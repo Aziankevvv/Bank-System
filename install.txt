@@ -1,0 +1,86 @@
+-- Casino bank and leaderboard updater for CC:Tweaked.
+-- Upload this file to Pastebin, then run: pastebin run <installer-id>
+-- Upload the four updated Lua files separately and enter their Pastebin IDs.
+
+local bankFiles = {
+  {label = 'bank-startup.lua', target = '/startup.lua', marker = 'broadcastAccountChanges'},
+  {label = 'bankAPI.lua', target = '/bankAPI.lua', marker = 'function removeAccount'},
+  {label = 'control.lua', target = '/control.lua', marker = 'For remove account by card ID type 6'},
+}
+local leaderboardFiles = {
+  {label = 'leaderboard.lua', target = '/leaderboard.lua', marker = 'casino_bank_accounts_v1'},
+}
+
+print('Casino updater')
+print('1 - Update bank computer')
+print('2 - Update leaderboard computer')
+write('Choose 1 or 2: ')
+local choice = read()
+local files
+if choice == '1' then
+  files = bankFiles
+elseif choice == '2' then
+  print('Is your leaderboard installed as startup.lua? (y/n)')
+  local answer = read():lower()
+  if answer ~= 'y' and answer ~= 'n' then error('Please enter y or n', 0) end
+  files = leaderboardFiles
+  if answer == 'y' then files[1].target = '/startup.lua' end
+else
+  error('No valid choice; nothing was changed', 0)
+end
+
+if not http or not http.get then
+  error('HTTP is disabled. Enable it in the ComputerCraft server settings.', 0)
+end
+
+print('Upload each updated file to Pastebin first.')
+print('Enter its new Pastebin ID or link when asked.')
+local downloads = {}
+for _, item in ipairs(files) do
+  write(item.label..': ')
+  local input = read():gsub('^%s+', ''):gsub('%s+$', '')
+  local id = input:match('pastebin%.com/raw/([%w]+)')
+    or input:match('pastebin%.com/([%w]+)')
+    or input:match('^([%w]+)$')
+  if not id or #id ~= 8 then error('Invalid Pastebin ID; nothing was changed', 0) end
+  local response, message = http.get('https://pastebin.com/raw/'..id)
+  if not response then error('Download failed: '..tostring(message)..'; nothing was changed', 0) end
+  local data = response.readAll()
+  response.close()
+  if not data or not data:find(item.marker, 1, true) then
+    error('Wrong or old file for '..item.label..'; nothing was changed', 0)
+  end
+  downloads[#downloads + 1] = {target = item.target, data = data}
+end
+
+-- Never touch /saves, /atms, the lifecycle state, or leaderboard data.
+local backup = '/casino-update-backup-'..tostring(os.epoch('utc'))
+while fs.exists(backup) do backup = backup..'-1' end
+fs.makeDir(backup)
+local ok, err = pcall(function()
+  for _, item in ipairs(downloads) do
+    if fs.exists(item.target) then
+      if fs.isDir(item.target) or fs.isReadOnly(item.target) then
+        error('Cannot replace '..item.target)
+      end
+      fs.copy(item.target, fs.combine(backup, fs.getName(item.target)))
+    end
+  end
+  for _, item in ipairs(downloads) do
+    local file = assert(fs.open(item.target, 'w'))
+    file.write(item.data)
+    file.close()
+  end
+end)
+
+if not ok then
+  printError('Update failed: '..tostring(err))
+  printError('Previous files copied before the error are in '..backup)
+  printError('Restore them from the backup before restarting.')
+  return
+end
+
+print('Update complete.')
+print('Old program files were saved in '..backup)
+print('Account and leaderboard data were not changed.')
+print('Restart this computer to use the update.')
