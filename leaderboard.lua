@@ -1,6 +1,6 @@
--- Casino leaderboard for CC:Tweaked. Monitor: 5 wide x 3 high, scale 0.5.
+-- Casino leaderboard for CC:Tweaked. Monitor: 5 wide x 3 high.
 local CONFIG = {
-  bankServer = 6829,
+  bankServer = 6829, -- Used to verify account lifecycle messages; never displayed.
   monitor = nil, -- nil = first connected monitor; or e.g. 'monitor_0'
   data = '/leaderboard_data',
   -- Optional allowlist: { [123] = true, [456] = true }; nil accepts all computers.
@@ -11,8 +11,11 @@ local games = {'Texas Poker','Roulette','Blackjack MP','Blackjack Solo','Slot Ma
 local monitor = CONFIG.monitor and peripheral.wrap(CONFIG.monitor) or peripheral.find('monitor')
 assert(monitor, 'Connect a monitor')
 local monitorName = peripheral.getName(monitor)
-monitor.setTextScale(0.5)
-local W,H=monitor.getSize()
+local W,H
+for _,scale in ipairs({2,1.5,1,0.5}) do
+  monitor.setTextScale(scale); W,H=monitor.getSize()
+  if W>=39 and H>=19 then break end
+end
 assert(W>=32 and H>=16, 'Monitor must have at least 32 x 16 characters at scale 0.5')
 local modemCount=0
 for _,name in ipairs(peripheral.getNames()) do
@@ -48,12 +51,7 @@ local function accept(sender,e)
   if db.seen[e.id] then return true end
   local key=tostring(e.account)
   local lifecycle=db.accountLifecycle[key]
-  if lifecycle and e.time<=lifecycle.deletedAt then
-    -- Acknowledge old queued game events without restoring the removed entry.
-    return true
-  end
-  -- A newly recreated account may send a game event before its activation
-  -- notice arrives. Do not acknowledge it yet; the game will retry it.
+  if lifecycle and e.time<=lifecycle.deletedAt then return true end
   if lifecycle and not lifecycle.active then return false end
   local p=db.players[key] or {account=e.account, games={}, wins=0, losses=0, draws=0, net=0}
   db.players[key]=p
@@ -72,7 +70,7 @@ local function accept(sender,e)
   save() -- acknowledge only after data and duplicate marker are durable
   return true
 end
-local function accountUpdate(sender, e)
+local function accountUpdate(sender,e)
   if sender~=CONFIG.bankServer or type(e)~='table' or not number(e.account) or
     e.account<0 or e.account%1~=0 or not number(e.revision) or
     not number(e.deletedAt) or e.deletedAt>e.revision or type(e.active)~='boolean' then return false end
@@ -95,6 +93,16 @@ end
 local function bar(y,text,bg,fg)
   monitor.setBackgroundColor(bg); monitor.setTextColor(fg or colors.white); monitor.setCursorPos(1,y); monitor.write((' '..text):sub(1,W)..string.rep(' ',math.max(0,W-#text-1)))
 end
+local function block(x,y,width,height,bg)
+  for row=y,math.min(H,y+height-1) do
+    monitor.setCursorPos(x,row); monitor.setBackgroundColor(bg)
+    monitor.write(string.rep(' ',math.min(width,W-x+1)))
+  end
+end
+local function button(x,y,width,height,title,bg,fg)
+  block(x,y,width,height,bg)
+  put(x+math.max(0,math.floor((width-#title)/2)),y+math.floor(height/2),title,fg or colors.white,bg)
+end
 local function cash(n) if n==nil then return '?' end return string.format('%+.0f',n) end
 local function rate(w,l) if w+l==0 then return '--' end return string.format('%.0f%%',w*100/(w+l)) end
 local function cardName(p,room) return (p.name or 'Card'):sub(1,math.max(0,room)) end
@@ -105,38 +113,47 @@ local function list()
 end
 local function render()
   monitor.setBackgroundColor(colors.black); monitor.clear(); rows={}
-  bar(1,'CASINO  |  LEADERBOARD',colors.blue,colors.white)
-  bar(2,'Bank '..CONFIG.bankServer..'  |  LIVE',colors.gray,colors.lightBlue)
+  if selected and not db.players[selected] then selected=nil end
+  bar(1,'CASINO  /  LEADERBOARD',colors.blue,colors.white)
+  bar(2,'LIVE  -  TAP A PLAYER',colors.gray,colors.lightBlue)
   if selected and db.players[selected] then
     local p=db.players[selected]
     local suffix='  #'..p.account
     put(2,4,cardName(p,W-1-#suffix)..suffix,colors.yellow)
-    put(2,5,'TOTAL: '..cash(p.net)..'  BAL: '..(p.balance and string.format('%.0f',p.balance) or '?'),p.net>=0 and colors.lime or colors.red)
-    put(2,6,'W '..p.wins..'  L '..p.losses..'  D '..p.draws..'  WR '..rate(p.wins,p.losses),colors.lightBlue)
-    bar(8,'GAME          PLAY  WIN%     NET',colors.gray)
+    put(2,5,'TOTAL: '..cash(p.net),p.net>=0 and colors.lime or colors.red)
+    put(2,6,'BALANCE: '..(p.balance and string.format('%.0f',p.balance) or '?'),colors.white)
+    put(2,7,'W '..p.wins..'  L '..p.losses..'  D '..p.draws..'  WR '..rate(p.wins,p.losses),colors.lightBlue)
+    bar(8,W<35 and 'GAME            N WIN%     NET' or 'GAME          PLAY  WIN%     NET',colors.gray)
     for i,game in ipairs(games) do
       local s=p.games[game] or {plays=0,wins=0,losses=0,net=0}
-      put(2,8+i,string.format('%-14s %3d %5s %8s',game,s.plays,rate(s.wins,s.losses),cash(s.net)),s.net>=0 and colors.lime or colors.red)
+      local line=W<35 and string.format('%-14s %2d %4s %7s',game,s.plays,rate(s.wins,s.losses),cash(s.net))
+        or string.format('%-14s %3d %5s %8s',game,s.plays,rate(s.wins,s.losses),cash(s.net))
+      put(2,8+i,line,s.net>=0 and colors.lime or colors.red)
     end
-    put(2,H-2,'BAL: last known bank balance',colors.lightGray)
-    bar(H,'< BACK',colors.blue)
+    if H>=19 then put(2,H-3,'BAL: last known bank balance',colors.lightGray) end
+    button(2,H-2,math.min(14,W-2),3,'< BACK',colors.blue,colors.white)
   else
-    local a=list(); local perPage=math.max(1,math.floor((H-6)/2)); local pages=math.max(1,math.ceil(#a/perPage))
+    local a=list(); local perPage=math.max(1,math.floor((H-6)/3)); local pages=math.max(1,math.ceil(#a/perPage))
     page=math.max(1,math.min(page,pages))
-    put(2,3,'RANK / CARD                NET',colors.lightGray)
+    put(2,3,'RANK  /  CARD',colors.lightGray)
     for slot=1,perPage do
-      local index=(page-1)*perPage+slot; local p=a[index]; local y=4+(slot-1)*2
+      local index=(page-1)*perPage+slot; local p=a[index]; local y=4+(slot-1)*3
       if p then
         local bg=slot%2==0 and colors.gray or colors.black
         local prefix='#'..index..' '; local suffix=' ['..p.account..']'
-        local title=prefix..cardName(p,W-1-#prefix-#suffix)..suffix
-        bar(y,title,bg,index==1 and colors.yellow or colors.white)
-        put(2,y+1,'$'..cash(p.net)..'  W'..p.wins..' L'..p.losses..' '..rate(p.wins,p.losses)..'  BAL:'..(p.balance and string.format('%.0f',p.balance) or '?'),p.net>=0 and colors.lime or colors.red,bg)
-        rows[y]=tostring(p.account); rows[y+1]=tostring(p.account)
+        local title=prefix..cardName(p,W-3-#prefix-#suffix)..suffix
+        block(1,y,W,3,bg)
+        put(2,y,title,index==1 and colors.yellow or colors.white,bg)
+        put(2,y+1,'NET '..cash(p.net)..'  W'..p.wins..' L'..p.losses..'  '..rate(p.wins,p.losses),p.net>=0 and colors.lime or colors.red,bg)
+        put(2,y+2,'BAL '..(p.balance and string.format('%.0f',p.balance) or '?')..'   DETAILS >',colors.lightBlue,bg)
+        rows[y]=tostring(p.account); rows[y+1]=tostring(p.account); rows[y+2]=tostring(p.account)
       end
     end
     if #a==0 then put(2,5,'Waiting for game results...',colors.lightGray) end
-    bar(H,string.format('< PREV    PAGE %d/%d    NEXT >',page,pages),colors.blue)
+    button(2,H-2,10,3,'< PREV',page>1 and colors.blue or colors.gray)
+    button(W-10,H-2,10,3,'NEXT >',page<pages and colors.blue or colors.gray)
+    local caption=string.format('%d / %d',page,pages)
+    put(math.floor((W-#caption)/2)+1,H-1,caption,colors.white)
   end
 end
 render()
@@ -148,8 +165,10 @@ while true do
     if accountUpdate(ev[2],ev[3]) then render() end
   elseif ev[1]=='monitor_touch' and ev[2]==monitorName then
     local x,y=ev[3],ev[4]
-    if y==H then
-      if selected then selected=nil elseif x<=math.floor(W/2) then page=page-1 else page=page+1 end
+    if y>=H-2 then
+      if selected and x<=15 then selected=nil
+      elseif not selected and x>=2 and x<=11 then page=page-1
+      elseif not selected and x>=W-10 and x<=W-1 then page=page+1 end
     elseif not selected and rows[y] then selected=rows[y] end
     render()
   elseif ev[1]=='monitor_resize' and ev[2]==monitorName then W,H=monitor.getSize(); render() end
