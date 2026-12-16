@@ -114,6 +114,20 @@ local function renameFloppy()
     if disk.getID(drive) == id then disk.eject(drive) end
 end
 
+-- Local administrative actions use the account's existing PIN internally;
+-- it is never displayed or requested from the operator.
+local function accountPinForAdmin(id)
+    local account = fs.open("saves/"..id, "r")
+    if not account then return nil, "Account not found" end
+    local balance = account.readLine()
+    local pin = account.readLine()
+    account.close()
+    if not balance or not pin or pin == "" then
+        return nil, "Account data is incomplete"
+    end
+    return pin
+end
+
 while true do
     unlock()
     local txt = chooseButton()
@@ -180,54 +194,40 @@ while true do
         if id == nil then
             printError("Must be valid card")
         else
-            print("Please enter 5 number pin")
-            local pin = read("*")
-            if (tonumber(pin)) then
-                if string.len(pin) ~= 5 then
-                    printError("Must be 5 numbers")
-                else
-                    if txt == "1" then
-                        print(bankAPI.balance(id, ATM, pin))
-                    elseif txt == "2" then
-                        print("Please enter deposit amount")
-                        local amount = read()
-                        if (tonumber(amount)) then
-                            amount = tonumber(amount)
-                            print(bankAPI.deposit(id, amount, ATM, pin))
-                        else
-                            printError("Must be a number")
-                        end
-                    elseif txt == "3" then
-                        print("Please enter withdraw amount")
-                        local amount = read()
-                        if (tonumber(amount)) then
-                            amount = tonumber(amount)
-                            print(bankAPI.withdraw(id, amount, ATM, pin))
-                        else
-                            printError("Must be a number")
-                        end
-                    elseif txt == "4" then
-                        print("Please enter transfer amount")
-                        local amount = read()
-                        if (tonumber(amount)) then
-                            print("Please enter id to transfer to")
-                            local id2 = read()
-                            if (tonumber(id2)) then
-                                id2 = tonumber(id2)
-                                print(bankAPI.transfer(id, id2, amount, ATM, pin))
-                            else
-                                printError("Must be a valid id")
-                            end
-                            
-                        else
-                            printError("Must be a number")
-                        end
-                    elseif txt == "5" then    
-                        print(bankAPI.create(id, ATM, pin))
-                    end
+            local pin, pinError
+            if txt == "5" then
+                print("Set a new 5-digit PIN for this card:")
+                pin = read("*")
+                if not pin:match("^%d%d%d%d%d$") then
+                    pin, pinError = nil, "PIN must be exactly 5 digits"
                 end
             else
-                printError("Must be a number")
+                pin, pinError = accountPinForAdmin(id)
+            end
+            if not pin then
+                printError(pinError)
+            elseif txt == "5" then
+                print(bankAPI.create(id, ATM, pin))
+            elseif txt == "1" then
+                print(bankAPI.balance(id, ATM, pin))
+            else
+                print("Please enter amount")
+                local amount = tonumber(read())
+                if not amount or amount <= 0 or amount ~= amount or amount == math.huge then
+                    printError("Amount must be a positive number")
+                elseif txt == "2" then
+                    print(bankAPI.deposit(id, amount, ATM, pin))
+                elseif txt == "3" then
+                    print(bankAPI.withdraw(id, amount, ATM, pin))
+                elseif txt == "4" then
+                    print("Please enter id to transfer to")
+                    local id2 = tonumber(read())
+                    if not id2 or id2 < 0 or id2 % 1 ~= 0 then
+                        printError("Must be a valid id")
+                    else
+                        print(bankAPI.transfer(id, id2, amount, ATM, pin))
+                    end
+                end
             end
         end
     else
