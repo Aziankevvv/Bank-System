@@ -6,15 +6,118 @@ term.setCursorPos(1, 1)
 local ATM = "server"
 local drive = "bottom"
 local logFile = "log" --No log yet. Future plans
+local PASSWORD = "Filipp"
+
+local buttons = {
+    {label="Read log", value="0"}, {label="Balance", value="1"},
+    {label="Deposit", value="2"}, {label="Withdraw", value="3"},
+    {label="Transfer", value="4"}, {label="Create account", value="5"},
+    {label="Remove account", value="6"}, {label="Rename floppy", value="7"},
+}
+
+local function clearScreen()
+    term.setBackgroundColor(colors.black)
+    term.setTextColor(colors.white)
+    term.clear()
+    term.setCursorPos(1, 1)
+end
+
+local function unlock()
+    while true do
+        clearScreen()
+        term.setTextColor(colors.yellow)
+        print("BANK CONTROL - LOCKED")
+        term.setTextColor(colors.white)
+        write("Password: ")
+        if read("*") == PASSWORD then return end
+        printError("Incorrect password")
+        sleep(1)
+    end
+end
+
+local function chooseButton()
+    local selected = 1
+    while true do
+        clearScreen()
+        local width, height = term.getSize()
+        local columns = width >= 38 and 2 or 1
+        local gap = columns == 2 and 1 or 0
+        local buttonWidth = math.floor((width - 2 - gap) / columns)
+        local rowHeight = columns == 2 and 3 or 1
+        local regions = {}
+        term.setTextColor(colors.yellow)
+        term.setCursorPos(2, 1)
+        term.write("BANK CONTROL")
+        for i, button in ipairs(buttons) do
+            local x = 2 + ((i - 1) % columns) * (buttonWidth + gap)
+            local y = 3 + math.floor((i - 1) / columns) * rowHeight
+            local label = button.label:sub(1, buttonWidth - 2)
+            local left = math.floor((buttonWidth - #label) / 2)
+            if y <= height then
+                term.setCursorPos(x, y)
+                term.setBackgroundColor(i == selected and colors.blue or colors.gray)
+                term.setTextColor(colors.white)
+                term.write(string.rep(" ", left)..label..string.rep(" ", buttonWidth-left-#label))
+                regions[#regions+1] = {x=x, y=y, last=x+buttonWidth-1, index=i}
+            end
+        end
+        term.setBackgroundColor(colors.black)
+        term.setTextColor(colors.lightGray)
+        if height >= 16 then
+            term.setCursorPos(2, height)
+            term.write(("Click or use arrows + Enter"):sub(1, width-1))
+        end
+        local event, a, b, c = os.pullEvent()
+        if event == "mouse_click" and a == 1 then
+            for _, region in ipairs(regions) do
+                if b >= region.x and b <= region.last and c == region.y then
+                    return buttons[region.index].value
+                end
+            end
+        elseif event == "key" then
+            if a == keys.enter or a == keys.numPadEnter then return buttons[selected].value end
+            if a == keys.left then selected = math.max(1, selected-1)
+            elseif a == keys.right then selected = math.min(#buttons, selected+1)
+            elseif a == keys.up then selected = math.max(1, selected-columns)
+            elseif a == keys.down then selected = math.min(#buttons, selected+columns) end
+        end
+    end
+end
+
+local function renameFloppy()
+    if peripheral.getType(drive) ~= "drive" then printError("Disk drive not found on "..drive); return end
+    print("Insert a floppy disk (Q to cancel).")
+    while not disk.isPresent(drive) do
+        local event, key = os.pullEvent()
+        if event == "key" and key == keys.q then return end
+    end
+    local id = disk.getID(drive)
+    if id == nil then
+        printError("This is not a floppy disk.")
+        disk.eject(drive)
+        return
+    end
+    print("Card ID: "..id)
+    print("Current name: "..(disk.getLabel(drive) or "(none)"))
+    write("New name (leave empty to cancel): ")
+    local name = read()
+    if name == "" then
+        print("Cancelled.")
+    elseif disk.getID(drive) ~= id then
+        printError("The floppy was removed or changed. Nothing renamed.")
+        return
+    else
+        local ok, err = pcall(disk.setLabel, drive, name)
+        if ok then print("Floppy renamed to: "..name)
+        else printError("Could not rename floppy: "..tostring(err)) end
+    end
+    if disk.getID(drive) == id then disk.eject(drive) end
+end
 
 while true do
-    term.setTextColor(colors.yellow)
-    print("To read log type 0. for balance type 1")
-    print("For deposit type 2, for withdraw type 3")
-    print("For transfer type 4, for add account type 5")
-    print("For remove account by card ID type 6")
-    term.setTextColor(1)
-    local txt = read()
+    unlock()
+    local txt = chooseButton()
+    clearScreen()
     if txt == "0" then
         print("Please enter the line you want to start at, this will read the next 3 lines")
         local number = read()
@@ -44,6 +147,8 @@ while true do
         else
             printError("Must be a number")
         end 
+    elseif txt == "7" then
+        renameFloppy()
     elseif txt == "6" then
         print("Enter the floppy disk ID to remove:")
         local id = read()
@@ -128,4 +233,7 @@ while true do
     else
         printError("Must be a number from the list")
     end
+    term.setTextColor(colors.lightGray)
+    print("\nPress Enter to return to the lock screen.")
+    read()
 end

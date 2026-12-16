@@ -5,7 +5,7 @@
 local bankFiles = {
   {label = 'bank-startup.lua', target = '/startup.lua', marker = 'broadcastAccountChanges'},
   {label = 'bankAPI.lua', target = '/bankAPI.lua', marker = 'function removeAccount'},
-  {label = 'control.lua', target = '/control.lua', marker = 'For remove account by card ID type 6'},
+  {label = 'control.lua', target = '/control.lua', marker = 'Rename floppy'},
 }
 local leaderboardFiles = {
   {label = 'leaderboard.lua', target = '/leaderboard.lua', marker = 'casino_bank_accounts_v1'},
