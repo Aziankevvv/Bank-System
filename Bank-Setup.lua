@@ -11,10 +11,12 @@ local config = {
     expenseAccount = false,
     -- Optional: only accept these ATM and game computer IDs, e.g. {[12]=true,[14]=true}
     trustedComputers = nil,
+    -- Optional dedicated player terminals, e.g. {[25]=true}. These cannot use the ATM API.
+    playerComputers = nil,
     allowATMCreation = true, -- Set false to issue accounts exclusively at this console.
 }
 
-assert(os.loadAPI("/bankAPI.lua"), "bankAPI.lua fehlt")
+assert(os.loadAPI("/bankAPI.lua"), "Missing bankAPI.lua")
 bankAPI.init()
 
 -- Only preselected fields are logged. Never serialize requests, PINs or passwords.
@@ -85,11 +87,11 @@ local function showTotals(total, count, stored, coins)
     m.setBackgroundColor(colors.black)
     m.clear()
     row(1, " CASINO BANK", colors.black, colors.lime)
-    row(2, (" Bestand  $%.2f"):format(stored), colors.lightBlue)
-    row(3, (" Karten   $%.2f"):format(total))
-    row(4, (config.expenseAccount and " Gewinn   $%.2f" or " Differenz $%.2f"):format(stored-total),
+    row(2, (" Reserve  $%.2f"):format(stored), colors.lightBlue)
+    row(3, (" Cards    $%.2f"):format(total))
+    row(4, (config.expenseAccount and " Profit   $%.2f" or " Net      $%.2f"):format(stored-total),
         stored >= total and colors.lime or colors.red)
-    row(6, " INVENTAR  /  "..count.." KARTEN", colors.white, colors.gray)
+    row(6, " INVENTORY  /  "..count.." CARDS", colors.white, colors.gray)
     local y = 7
     for name, quantity in pairs(coins) do
         row(y, " "..quantity.." x "..name)
@@ -121,6 +123,7 @@ end
 
 local function serveBank(sender, msg)
     if type(msg) ~= "table" or not coinIndex[msg[1]] or not validNumber(sender) or sender % 1 ~= 0 then return end
+    if config.playerComputers and config.playerComputers[sender] then return end
     if config.trustedComputers and not config.trustedComputers[sender] then return end
     local op, i = msg[1], coinIndex[msg[1]]
     local ok, success, result = pcall(dispatch, msg)
@@ -140,6 +143,80 @@ local function serveBank(sender, msg)
     end
     log(entry)
     if success and op ~= "bal" then os.queueEvent("bank_changed") end
+end
+
+-- Player terminals never receive account files, PINs, admin permissions or
+-- another player's balance. Each transfer consumes one server-side preview.
+local playerProtocol = "casino_player_v1"
+local sessions, retryAfter = {}, {}
+local function servePlayer(sender, msg)
+    if not validNumber(sender) or type(msg) ~= "table" or type(msg.request) ~= "string"
+        or #msg.request > 64 then return end
+    local allowed = config.playerComputers or config.trustedComputers
+    local function reply(data)
+        data.request = msg.request
+        rednet.send(sender, data, playerProtocol)
+    end
+    if allowed and not allowed[sender] then return reply({error="Terminal not authorized"}) end
+    local now = os.epoch("utc")
+    local session = sessions[sender]
+    if msg.action == "login" then
+        sessions[sender] = nil
+        if (retryAfter[sender] or 0) > now then return reply({error="Wait before trying again"}) end
+        if not validNumber(msg.card) or type(msg.pin) ~= "string" or not msg.pin:match("^%d%d%d%d%d$") then
+            return reply({error="Invalid card or PIN"})
+        end
+        session = {card=msg.card, pin=msg.pin, token=tostring(now).."-"..math.random(1000000000)}
+    elseif not session or session.token ~= msg.token or session.expires <= now then
+        return reply({error="Session expired", locked=true})
+    elseif msg.action == "logout" then
+        sessions[sender] = nil
+        return
+    elseif msg.action ~= "refresh" and msg.action ~= "review" and msg.action ~= "send" then
+        return reply({error="Action unavailable"})
+    end
+    local valid, balance = bankAPI.balance(session.card, sender, session.pin)
+    if not valid then
+        sessions[sender], retryAfter[sender] = nil, now+2000
+        return reply({error="Invalid card or PIN",locked=true})
+    end
+    balance = tonumber(balance)
+    session.expires = now+90000
+    sessions[sender] = session
+    local result = {balance=balance, name=bankAPI.adminName(session.card)}
+    if msg.action == "login" then
+        result.token = session.token
+    elseif msg.action == "review" then
+        session.pending = nil
+        local amount, target = msg.amount, msg.target
+        if not validNumber(amount) or amount <= 0 or amount >= 1e12 or
+            amount ~= math.floor(amount*100+0.5)/100 then return reply({error="Invalid amount"}) end
+        if not validNumber(target) or not bankAPI.isAccount(target) then
+            return reply({error="Recipient not found"})
+        end
+        if target == session.card then return reply({error="Choose another card"}) end
+        if amount > balance then return reply({error="Insufficient funds",balance=balance}) end
+        result.targetName = bankAPI.adminName(target)
+        session.pending = {request=msg.request, balance=balance, amount=amount,
+            target=target, name=result.targetName}
+    elseif msg.action == "send" then
+        local p = session.pending
+        session.pending = nil
+        if not p or msg.review ~= p.request or p.balance ~= balance or
+            p.name ~= bankAPI.adminName(p.target) then
+            return reply({error="Review the transfer again",balance=balance})
+        end
+        local ok, value = bankAPI.transfer(session.card, p.target, p.amount, sender, session.pin)
+        if not ok then return reply({error="Transfer declined",balance=balance}) end
+        result.balance = value
+        log({type="tra",account=session.card,account2=p.target,amount=p.amount,
+            atmId=sender,result=true,response=value})
+        os.queueEvent("bank_changed")
+        pcall(refreshMonitor)
+    else
+        session.pending = nil
+    end
+    reply(result)
 end
 
 local function connect()
@@ -168,7 +245,12 @@ while true do
     if event == "rednet_message" and c == "banking" then
         local ok = pcall(serveBank, a, b)
         if not ok then console("bank_error") end
+    elseif event == "rednet_message" and c == playerProtocol then
+        if not pcall(servePlayer, a, b) then console("bank_error") end
     elseif event == "timer" and a == broadcast then
+        local now = os.epoch("utc")
+        for id, s in pairs(sessions) do if s.expires <= now then sessions[id] = nil end end
+        for id, t in pairs(retryAfter) do if t <= now then retryAfter[id] = nil end end
         if config.online then pcall(broadcastAccountChanges) end
         broadcast = os.startTimer(3)
     else
@@ -186,7 +268,7 @@ while true do
             term.setTextColor(colors.white)
             term.clear()
             term.setCursorPos(1, 1)
-            print("Bank gestoppt. Neustart mit reboot.")
+            print("Bank stopped. Run reboot to restart.")
             return
         end
     end
@@ -255,17 +337,17 @@ local function history()
 end
 
 local messages = {
-    ["Account not found"]="Konto nicht gefunden",
-    ["Invalid account data"]="Kontodatei pr\252fen",
-    ["Already an account"]="Konto existiert bereits",
-    ["Invalid PIN"]="PIN muss 5 Ziffern haben",
-    ["Invalid amount"]="Betrag pr\252fen",
-    ["Invalid card ID"]="Ung\252ltige Karten-ID",
-    ["Invalid name"]="Name mit 1 bis 32 Zeichen eingeben",
-    ["Balance to low"]="Guthaben reicht nicht",
-    ["Balance limit"]="Guthaben zu hoch",
-    ["Same account"]="Anderes Zielkonto w\228hlen",
-    ["Balance changed"]="Saldo ge\228ndert. Bitte erneut pr\252fen.",
+    ["Account not found"]="Account not found",
+    ["Invalid account data"]="Check the account file",
+    ["Already an account"]="Account already exists",
+    ["Invalid PIN"]="PIN must be 5 digits",
+    ["Invalid amount"]="Check the amount",
+    ["Invalid card ID"]="Invalid card ID",
+    ["Invalid name"]="Enter a name with 1 to 32 characters",
+    ["Balance to low"]="Insufficient funds",
+    ["Balance limit"]="Balance limit exceeded",
+    ["Same account"]="Select another recipient",
+    ["Balance changed"]="Balance changed. Review it again.",
 }
 
 return function(config, audit)
@@ -368,7 +450,7 @@ return function(config, audit)
             s.create = create
             page("wait")
             if s.drive and disk.isPresent(drive) then
-                fail("Bitte eine Diskette einlegen")
+                fail("Insert a floppy disk")
             end
             return
         end
@@ -380,8 +462,8 @@ return function(config, audit)
             if label then bankAPI.adminRename(s.id, label) end
             detail()
             if stored and not syncLabel(s.id, stored) then
-                fail("Diskettenname konnte nicht gesetzt werden")
-            elseif create then notice("Konto existiert bereits") end
+                fail("Could not set the disk label")
+            elseif create then notice("Account already exists") end
         elseif reason == "Account not found" then
             s.name = label
             page("cre")
@@ -393,7 +475,7 @@ return function(config, audit)
     local function checkCard()
         if not s.physical or diskID() == s.id then return true end
         home()
-        fail("Karte gewechselt. Vorgang abgebrochen.")
+        fail("Card changed. Action canceled.")
         return false
     end
     local function back()
@@ -413,16 +495,16 @@ return function(config, audit)
     end
 
     local function authenticate()
-        if now() < blockedUntil then fail("Kurz warten und erneut versuchen") return end
+        if now() < blockedUntil then fail("Please wait and try again") return end
         local password = s.input
         if s.setup and not s.first then
-            if #password < 8 or not password:find("%S") then fail("Mindestens 8 Zeichen") return end
+            if #password < 8 or not password:find("%S") then fail("Use at least 8 characters") return end
             s.first, s.input, s.message = password, "", nil
             return
         end
         if s.setup and password ~= s.first then
             page("login")
-            fail("Passw\246rter stimmen nicht \252berein")
+            fail("Passwords do not match")
             return
         end
         s.input, s.first, s.progress, s.message = "", nil, 0, nil
@@ -437,7 +519,7 @@ return function(config, audit)
         local ok, result = coroutine.resume(checking)
         if not ok then
             lock()
-            fail("Admin-Datei pr\252fen")
+            fail("Check the admin file")
         elseif coroutine.status(checking) ~= "dead" then
             s.progress = result
             os.queueEvent("bank_auth")
@@ -449,7 +531,7 @@ return function(config, audit)
                 if s.disk then scan(false) end
             else
                 blockedUntil = now() + 2000
-                fail("Passwort falsch")
+                fail("Incorrect password")
             end
         end
     end
@@ -464,7 +546,7 @@ return function(config, audit)
         else
             detail()
         end
-        if ok then notice(label) else fail("Gespeichert, aber Log nicht verf\252gbar") end
+        if ok then notice(label) else fail("Saved. Activity log unavailable.") end
     end
     local function savePin()
         if not s.input:match("^%d%d%d%d%d$") then fail("Invalid PIN") return end
@@ -472,7 +554,7 @@ return function(config, audit)
             s.first, s.input, s.message = s.input, "", nil
         elseif s.first ~= s.input then
             page(s.page)
-            fail("PINs stimmen nicht \252berein")
+            fail("PINs do not match")
         else
             local ok, reason
             if s.page == "cre" then
@@ -482,7 +564,7 @@ return function(config, audit)
             end
             s.first, s.input = nil, ""
             if ok then
-                record(s.page, s.page == "cre" and "Konto angelegt" or "PIN ge\228ndert")
+                record(s.page, s.page == "cre" and "Account created" or "PIN updated")
             else
                 if reason == "Already an account" then detail() end
                 fail(reason)
@@ -490,12 +572,12 @@ return function(config, audit)
         end
     end
     local function amount()
-        local n = tonumber((s.input:gsub(",", ".")))
+        local n = tonumber(s.input)
         if n and n > 0 and n < 1e12 then return n end
     end
     local function prepare(action)
         local n = amount()
-        if not n then fail("Positiven Betrag eingeben") return end
+        if not n then fail("Enter an amount greater than zero") return end
         if action ~= "dep" and n > s.balance then fail("Balance to low") return end
         if action == "dep" and s.balance + n >= 1e12 then fail("Balance limit") return end
         s.original, s.expected, s.action, s.amount = s.input, s.balance, action, n
@@ -509,7 +591,7 @@ return function(config, audit)
                 openList()
                 return
             end
-            if diskID() ~= s.disk then home() fail("Karte erneut einlegen") return end
+            if diskID() ~= s.disk then home() fail("Reinsert the card") return end
             s.id, s.physical = s.disk, true
             s.balance = bankAPI.adminBalance(s.id)
             s.name = bankAPI.adminName(s.id) or diskName(s.id)
@@ -521,8 +603,8 @@ return function(config, audit)
         if not name then fail("Invalid name") return end
         -- An unissued floppy can still be labelled before creating its account.
         if s.balance == nil then
-            if syncLabel(s.id, name) then record("rename", "Karte umbenannt")
-            else fail("Umbenennen fehlgeschlagen") end
+            if syncLabel(s.id, name) then record("rename", "Card renamed")
+            else fail("Could not rename the card") end
             return
         end
         local ok, err = bankAPI.adminRename(s.id, name)
@@ -533,8 +615,8 @@ return function(config, audit)
         if not tostring(s.id):find(s.query, 1, true) and not name:lower():find(s.query:lower(), 1, true) then
             s.query, s.pageNo = "", 1
         end
-        record("rename", synced and "Karte umbenannt" or "Name gespeichert. Karte sp\228ter einlegen.")
-        if present and not synced then fail("Name gespeichert. Diskette pr\252fen.") end
+        record("rename", synced and "Card renamed" or "Name saved. Insert the card to sync.")
+        if present and not synced then fail("Name saved. Check the disk.") end
     end
     local function submit()
         if s.page == "login" then
@@ -552,15 +634,15 @@ return function(config, audit)
         elseif s.page == "confirm" then
             local ok, res = bankAPI.adminBook(s.id, s.expected, s.action, s.amount, s.target)
             if ok then
-                record(s.action, "Buchung gespeichert")
+                record(s.action, "Transaction complete")
             else
                 detail(s.original)
                 fail(res)
             end
         elseif s.page == "delete" then
-            if s.input ~= "DELETE" then fail("Zum L\246schen DELETE eingeben") return end
+            if s.input ~= "DELETE" then fail("Type DELETE to confirm") return end
             local ok, res = bankAPI.removeAccount(s.id, s.balance)
-            if ok then record("delete", "Konto gel\246scht") else detail() fail(res) end
+            if ok then record("delete", "Account deleted") else detail() fail(res) end
         elseif s.page == "rename" then
             rename()
         end
@@ -608,23 +690,23 @@ return function(config, audit)
             local i = tonumber(id:sub(4))
             local n = i == 5 and s.balance or (amount() or 0) + ({10,50,100,500})[i]
             if n >= 1e12 then fail("Balance limit") return end
-            s.input, s.message = string.format("%.2f",n):gsub("%.",","), nil
+            s.input, s.message = string.format("%.2f",n), nil
         end
     end
 
     local function edit(text)
         if s.page == "login" then
-            if #text > 64 or text:find("%c") then fail("Maximal 64 Zeichen") return end
+            if #text > 64 or text:find("%c") then fail("Use up to 64 characters") return end
         elseif s.page == "detail" then
-            text = text:gsub("%.", ",")
-            local whole = text:match("^(%d*),?%d?%d?$")
-            if not whole or #whole > 12 then fail("Betrag mit maximal 2 Dezimalstellen") return end
+            text = text:gsub(",", ".")
+            local whole = text:match("^(%d*)%.?%d?%d?$")
+            if not whole or #whole > 12 then fail("Use up to two decimal places") return end
         elseif s.page == "cre" or s.page == "pin" then
             if #text > 5 or text:find("%D") then fail("Invalid PIN") return end
         elseif s.page == "tra" then
             if #text > 10 or text:find("%D") then fail("Invalid card ID") return end
         elseif s.page == "rename" or s.page == "list" then
-            if #text > 32 or text:find("%c") then fail("Maximal 32 Zeichen") return end
+            if #text > 32 or text:find("%c") then fail("Use up to 32 characters") return end
         elseif s.page == "delete" then
             if #text > 6 then return end
         else
@@ -707,7 +789,7 @@ return function(config, audit)
             lock()
         elseif (s.unlocked or s.first or s.input ~= "") and now()-s.last >= config.idleSeconds*1000 then
             lock()
-            notice("Automatisch gesperrt")
+            notice("Locked due to inactivity")
         elseif event == "timer" and a == timer then
             s.tick = s.tick + 1
             local expired = s.message and now() >= s.untilTime
@@ -722,7 +804,7 @@ return function(config, audit)
         elseif event == "term_resize" then
             if s.page == "list" or s.page == "log" then paginate() end
         elseif event == "bank_error" and s.unlocked then
-            fail("Bankdaten oder Speicherplatz pr\252fen")
+            fail("Check bank data or free space")
         elseif event == "bank_changed" and s.unlocked then
             if s.page == "home" or s.page == "list" then
                 refresh()
@@ -730,20 +812,20 @@ return function(config, audit)
                 detail(s.input)
             elseif s.page == "cre" and bankAPI.isAccount(s.id) then
                 detail()
-                notice("Konto existiert bereits")
+                notice("Account already exists")
             end
         elseif s.unlocked and (event == "disk" or event == "disk_eject"
                 or event == "peripheral" or event == "peripheral_detach") and a == drive then
             updateDrive()
             if s.physical and (event == "disk_eject" or event == "peripheral_detach" or s.disk ~= s.id) then
                 home()
-                if event == "disk" then fail("Karte gewechselt. Vorgang abgebrochen.") end
+                if event == "disk" then fail("Card changed. Action canceled.") end
             elseif event == "disk" and (s.page == "home" or s.page == "wait") then
                 scan(s.page == "wait" and s.create)
             elseif event == "disk" and s.page == "detail" and not s.physical
                 and s.disk == s.id and s.name then
-                if syncLabel(s.id, s.name) then notice("Diskettenname aktualisiert")
-                else fail("Diskette pr\252fen") end
+                if syncLabel(s.id, s.name) then notice("Disk label updated")
+                else fail("Check the disk") end
             end
         elseif not checking and (event == "mouse_click" or event == "mouse_scroll"
                 or event == "char" or event == "paste" or event == "key") then
@@ -763,7 +845,7 @@ return function(config, audit)
         if event == "timer" and a == timer then timer = os.startTimer(0.13) end
         if not ok then
             lock()
-            fail("Bankdaten und Laufwerk pr\252fen")
+            fail("Check bank data and the drive")
         elseif not redraw then
             return
         end
@@ -1116,8 +1198,8 @@ end
 
 local function money(v)
     local integer, decimals = string.format("%.2f", math.abs(v)):match("^(%d+)%.(%d+)$")
-    integer = integer:reverse():gsub("(%d%d%d)", "%1."):reverse():gsub("^%.", "")
-    return (v < 0 and "-" or "")..integer..","..decimals.." $"
+    integer = integer:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+    return (v < 0 and "-$" or "$")..integer.."."..decimals
 end
 
 local function region(action, x, y, w, h)
@@ -1191,10 +1273,13 @@ local function header(s, title, back)
         put(L, 1, " // ", ink, mint)
         put(L+5, 1, "CASINO BANK", white)
     end
-    if s.unlocked then
-        button("lock", R-8, 1, 9, 1, "Sperren", raised, white)
+    if s.player then
+        if s.id and s.page ~= "playerAccount" then button("logout", R-9, 1, 10, 1, "Sign out", wine, rose)
+        else right(R, 1, "PLAYER", aqua) end
+    elseif s.unlocked then
+        button("lock", R-8, 1, 9, 1, "Lock", raised, white)
         if not back then
-            local status = s.online and "ONLINE" or "LOKAL"
+            local status = s.online and "ONLINE" or "LOCAL"
             local id = "#"..os.getComputerID()
             if #id + #status + 29 <= width then status = id.."  "..status end
             right(R-11, 1, status, s.online and mint or amber)
@@ -1213,43 +1298,43 @@ end
 
 local function login(s)
     header(s)
-    card(s, "CASINO BANK   /   ADMIN", s.setup and "Zugang einrichten" or "Konsole gesperrt")
-    local prompt = s.setup and (s.first and "Passwort wiederholen" or "Neues Passwort  /  mind. 8 Zeichen")
-        or "Admin-Passwort"
+    card(s, "CASINO BANK   /   ADMIN", s.setup and "Set up admin access" or "Console locked")
+    local prompt = s.setup and (s.first and "Confirm password" or "New password  /  at least 8 characters")
+        or "Admin password"
     put(L+2, 9, prompt, dim)
-    field(L+2, 10, width-4, s.input, "Passwort eingeben", true)
+    field(L+2, 10, width-4, s.input, "Enter password", true)
     if s.progress then
         local length = math.floor((width-4)*s.progress)
         fill(L+2, 13, width-4, 3, surface)
         fill(L+2, 13, length, 3, deep)
-        center(L+2, 14, width-4, "Pr\252fung  "..math.floor(s.progress*100).."%", mint)
+        center(L+2, 14, width-4, "Verifying  "..math.floor(s.progress*100).."%", mint)
         cursor = nil
     else
-        local label = s.setup and (s.first and "Zugang anlegen" or "Weiter") or "Entsperren"
+        local label = s.setup and (s.first and "Create login" or "Next") or "Unlock"
         button("submit", L+2, 13, width-4, 3, label.."  >", mint, ink)
     end
-    footer(s, s.setup and "Nur f\252r den Bankcomputer" or "Mit Enter best\228tigen")
+    footer(s, s.setup and "For this bank computer only" or "Press Enter to confirm")
 end
 
 local function home(s)
     header(s)
-    card(s, "GESAMTGUTHABEN", money(s.total), #s.cards.." aktiv")
-    pair(9, 3, {"scan","Karte lesen  >",deep,mint},{"create","+  Konto anlegen",plum,violet})
-    pair(13, 3, {"list","Aktive ID-Karten",raised,white},{"log","Protokoll",surface,aqua})
+    card(s, "TOTAL BALANCE", money(s.total), #s.cards.." active")
+    pair(9, 3, {"scan","Read card  >",deep,mint},{"create","+  Create account",plum,violet})
+    pair(13, 3, {"list","Active ID cards",raised,white},{"log","Activity log",surface,aqua})
     local renameX = s.disk and R-20 or R-10
     button("rename", renameX, 17, 10, 1, "Rename", plum, violet)
     if s.disk then
-        local name = s.diskName or "Ohne Namen"
+        local name = s.diskName or "Unnamed"
         put(L, 17, fit("#"..s.disk.."  "..name, renameX-L-1), mint)
-        button("eject", R-9, 17, 10, 1, "Auswerfen", surface, amber)
+        button("eject", R-9, 17, 10, 1, "Eject", surface, amber)
     else
-        put(L+1, 17, s.drive and "Karte einlegen zum \214ffnen" or "Kein Laufwerk verbunden", s.drive and aqua or amber)
+        put(L+1, 17, s.drive and "Insert a card to open it" or "No drive connected", s.drive and aqua or amber)
     end
-    footer(s, s.skipped > 0 and (s.skipped.." Kontodateien nicht lesbar") or "Pfeiltasten + Enter    /    F12 sperrt")
+    footer(s, s.skipped > 0 and (s.skipped.." unreadable account files") or "Arrow keys + Enter    /    F12 to lock")
 end
 
 local function waiting(s)
-    header(s, s.create and "Konto anlegen" or "Karte lesen", "Start")
+    header(s, s.create and "Create account" or "Read card", "Home")
     fill(L, 4, width, 10, surface)
     local x = math.floor((W-14)/2)
     local offset = math.floor(1.5 + 1.5 * math.sin(s.tick * 0.4))
@@ -1257,22 +1342,22 @@ local function waiting(s)
     fill(x, 6+offset, 15, 1, deep)
     put(x+1, 7+offset, "ID", ink)
     fill(x-2, 10, 19, 1, ink)
-    center(L, 12, width, s.drive and "Bitte Karte einlegen" or "Laufwerk fehlt", white)
-    button("backWait", L, 16, width, 1, "Abbrechen")
-    footer(s, "Laufwerk  /  "..s.driveName)
+    center(L, 12, width, s.drive and "Insert a card" or "Drive not found", white)
+    button("backWait", L, 16, width, 1, "Cancel")
+    footer(s, "Drive  /  "..s.driveName)
 end
 
 local function pager(s)
     local y = H-2
-    if s.pageNo > 1 then button("prev", L, y, 10, 1, "< Zur\252ck", raised, aqua) end
-    if s.pageNo < s.pages then button("next", R-9, y, 10, 1, "Weiter >", raised, aqua) end
+    if s.pageNo > 1 then button("prev", L, y, 10, 1, "< Back", raised, aqua) end
+    if s.pageNo < s.pages then button("next", R-9, y, 10, 1, "Next >", raised, aqua) end
     center(L+10, y, width-20, s.pageNo.." / "..s.pages, dim)
 end
 
 local function list(s)
-    header(s, s.renameList and "Rename" or "Aktive ID-Karten", "Start")
-    field(L, 3, width-18, s.input, "ID oder Name suchen", false)
-    button("sort", R-16, 3, 17, 1, s.byMoney and "Guthaben  v" or "Karten-ID  ^", plum, violet)
+    header(s, s.renameList and "Rename" or "Active ID cards", "Home")
+    field(L, 3, width-18, s.input, "Search ID or name", false)
+    button("sort", R-16, 3, 17, 1, s.byMoney and "Balance  v" or "Card ID  ^", plum, violet)
     local nameX = L + 9
     for n = 1, s.perPage do
         local item = s.filtered[(s.pageNo-1)*s.perPage+n]
@@ -1280,7 +1365,7 @@ local function list(s)
     end
     put(L+1, 5, "ID", dim)
     put(nameX, 5, "NAME", dim)
-    right(R-3, 5, "GUTHABEN", dim)
+    right(R-3, 5, "BALANCE", dim)
     for n = 1, s.perPage do
         local item = s.filtered[(s.pageNo-1)*s.perPage+n]
         if not item then break end
@@ -1289,100 +1374,147 @@ local function list(s)
         fill(L, y, width, 1, active and mint or n%2==1 and surface or base)
         put(L+1, y, "#"..item.id, active and ink or white)
         local amount = money(item.balance)
-        put(nameX, y, fit(item.name or "Ohne Namen", R-3-#amount-nameX), active and ink or item.name and white or dim)
+        put(nameX, y, fit(item.name or "Unnamed", R-3-#amount-nameX), active and ink or item.name and white or dim)
         right(R-3, y, amount, active and ink or mint)
         put(R-1, y, ">", active and ink or dim)
     end
     if #s.filtered == 0 then
-        center(L, 9, width, s.input == "" and "Keine aktiven Karten" or "Keine passende ID", dim)
+        center(L, 9, width, s.input == "" and "No active cards" or "No matching cards", dim)
     end
     pager(s)
-    footer(s, s.renameList and "Karte zum Umbenennen ausw\228hlen" or
-        s.skipped > 0 and s.skipped.." Kontodateien nicht lesbar" or "Karte ausw\228hlen zum Bearbeiten")
+    footer(s, s.renameList and "Select a card to rename" or
+        s.skipped > 0 and s.skipped.." unreadable account files" or "Select a card to edit")
 end
 
 local function detail(s)
-    header(s, "Konto", s.physical and "Start" or "Liste")
-    card(s, "KARTE  #"..s.id, money(s.balance), s.physical and "Laufwerk" or "Liste", s.name or "Ohne Namen")
+    header(s, "Account", s.physical and "Home" or "List")
+    card(s, "CARD  #"..s.id, money(s.balance), s.physical and "Drive" or "List", s.name or "Unnamed")
     if s.physical then
-        button("eject", R-10, 7, 11, 1, "Auswerfen", deep, white)
+        button("eject", R-10, 7, 11, 1, "Eject", deep, white)
     end
-    put(L, 9, "Betrag", white)
-    field(L+8, 9, width-14, s.input, "0,00 $", false)
-    button("clear", R-4, 9, 5, 1, "C", surface, rose)
+    put(L, 9, "Amount", white)
+    field(L+8, 9, width-14, s.input, "$0.00", false)
+    button("clear", R-4, 9, 5, 1, "Clear", surface, rose)
     local quick = {"+10", "+50", "+100", "+500", "Max."}
     for i, label in ipairs(quick) do
         local x = math.floor((i-1)*(width+1)/5)
         local last = math.floor(i*(width+1)/5)
         button("add"..i, L+x, 11, last-x-1, 1, label, surface, aqua)
     end
-    pair(13, 3, {"dep","+ Einzahlen",mint,ink},{"wit","- Abbuchen",wine,rose})
+    pair(13, 3, {"dep","+ Deposit",mint,ink},{"wit","- Withdraw",wine,rose})
     local compact = width < 43
-    local actions = {{"tra",compact and "Transfer" or "\220berweisen",aqua},
-        {"pin",compact and "Neue PIN" or "PIN \228ndern",violet}}
+    local actions = {{"tra","Transfer",aqua},
+        {"pin",compact and "New PIN" or "Change PIN",violet}}
     actions[#actions+1] = {"rename","Rename",white}
-    actions[#actions+1] = {"delete","L\246schen",rose}
+    actions[#actions+1] = {"delete","Delete",rose}
     for i, item in ipairs(actions) do
         local x = math.floor((i-1)*(width+1)/#actions)
         local last = math.floor(i*(width+1)/#actions)
         button(item[1], L+x, 17, last-x-1, 1, item[2], surface, item[3])
     end
-    footer(s, "Betrag eingeben und Aktion w\228hlen")
+    footer(s, "Enter an amount and choose an action")
 end
 
-local verbs = {dep="Einzahlen", wit="Abbuchen", tra="\220berweisen", cre="Anlegen",
-    pin="PIN \228ndern", delete="L\246schen", bal="Abfrage", rename="Rename"}
+local verbs = {dep="Deposit", wit="Withdraw", tra="Transfer", cre="Create",
+    pin="Change PIN", delete="Delete", bal="Balance", rename="Rename"}
 local function form(s)
     local mode = s.page
     local isPin = mode == "pin" or mode == "cre"
-    header(s, verbs[mode], "Zur\252ck")
-    local value = mode == "cre" and "Neues Konto" or s.balance and money(s.balance) or "Ohne Konto"
-    card(s, "KARTE  #"..s.id, value, nil, s.name or "Ohne Namen")
+    header(s, verbs[mode], "Back")
+    local value = mode == "cre" and "New account" or s.balance and money(s.balance) or "No account"
+    card(s, "CARD  #"..s.id, value, nil, s.name or "Unnamed")
     local labels = {
-        pin = "Neue PIN  /  5 Ziffern",
-        cre = "PIN vergeben  /  5 Ziffern",
-        tra = "Ziel-ID f\252r "..money(s.amount or 0),
-        delete = "Zum L\246schen DELETE eingeben",
-        rename = "Neuer Kartenname  /  max. 32 Zeichen",
+        pin = "New PIN  /  5 digits",
+        cre = "Set PIN  /  5 digits",
+        tra = "Recipient ID for "..money(s.amount or 0),
+        delete = "Type DELETE to confirm",
+        rename = "New card name  /  up to 32 characters",
     }
-    put(L+1, 9, s.first and "PIN wiederholen" or labels[mode], mode == "delete" and rose or dim)
+    put(L+1, 9, s.first and "Confirm PIN" or labels[mode], mode == "delete" and rose or dim)
     field(L+1, 10, width-2, s.input, isPin and "_ _ _ _ _" or "", isPin)
-    local label = (isPin and not s.first or mode == "tra") and "Weiter" or verbs[mode]
-    if mode == "rename" then label = "Speichern" end
-    pair(13, 3, {"cancel","Abbrechen"}, {"submit",label,mode=="delete" and rose or mint,ink})
-    footer(s, mode == "delete" and "Konto und Guthaben gehen verloren!" or
-        mode == "cre" and "Startguthaben  0,00 $" or
-        mode == "rename" and s.balance and "Anzeigename auf dem Leaderboard" or "Mit Enter best\228tigen")
+    local label = (isPin and not s.first or mode == "tra") and "Next" or verbs[mode]
+    if mode == "rename" then label = "Save" end
+    pair(13, 3, {"cancel","Cancel"}, {"submit",label,mode=="delete" and rose or mint,ink})
+    footer(s, mode == "delete" and "Deletes the account and all its funds!" or
+        mode == "cre" and "Opening balance  $0.00" or
+        mode == "rename" and s.balance and "Display name on the leaderboard" or "Press Enter to confirm")
 end
 
 local function confirm(s)
-    header(s, "Buchung pr\252fen", "Zur\252ck")
+    header(s, s.player and "Review transfer" or "Review", "Back")
     local positive = s.action == "dep"
     local title = verbs[s.action].."  /  #"..s.id
     if s.target then title = "Transfer  #"..s.id.." > #"..s.target end
     fill(L, 3, width, 9, surface)
     put(L+2, 4, title, white)
-    local name = s.name or "Ohne Namen"
+    local name = s.name or "Unnamed"
     if s.target then
         local room = math.floor((width-7)/2)
-        name = fit(name, room).." > "..fit(s.targetName or "Ohne Namen", room)
+        name = fit(name, room).." > "..fit(s.targetName or "Unnamed", room)
     end
     put(L+2, 5, name, aqua)
-    put(L+2, 6, "Bisher", dim)
+    put(L+2, 6, "Before", dim)
     right(R-2, 6, money(s.expected), white)
-    put(L+2, 7, "Betrag", dim)
+    put(L+2, 7, "Amount", dim)
     right(R-2, 7, (positive and "+ " or "- ")..money(s.amount), positive and mint or rose)
     fill(L, 9, width, 3, deep)
-    put(L+2, 10, "Danach", mint)
+    put(L+2, 10, "After", mint)
     right(R-2, 10, money(s.expected + (positive and s.amount or -s.amount)), mint)
-    pair(13, 3, {"cancel","Abbrechen"}, {"submit","Jetzt buchen",positive and mint or rose,ink})
-    footer(s, "Bitte ID und Betrag pr\252fen")
+    pair(13, 3, {"cancel","Cancel"}, {"submit",s.player and "Send money" or "Confirm",positive and mint or rose,ink})
+    footer(s, "Check the card ID and amount")
+end
+
+local function playerIdle(s)
+    header(s)
+    card(s, "PLAYER BANKING", "Welcome")
+    local offset = math.floor(1.5+1.5*math.sin(s.tick*0.4))
+    local x = math.floor((W-14)/2)
+    fill(x, 9+offset, 15, 3, mint)
+    fill(x, 10+offset, 15, 1, deep)
+    put(x+1, 10+offset, "ID", white)
+    fill(x-2, 14, 19, 1, raised)
+    center(L, 16, width, s.drive and "Insert your ID card" or "Connect a disk drive", white)
+    footer(s, s.online and "Check your balance or send money" or "Modem offline")
+end
+
+local function playerAccount(s)
+    header(s)
+    card(s, "CARD  #"..s.id, money(s.balance), "Balance", s.name or "Unnamed")
+    button("transfer", L, 9, width, 3, "Transfer money  >", mint, ink)
+    pair(13, 3, {"refresh","Refresh balance",surface,aqua},{"logout","End & eject",wine,rose})
+    footer(s, "Auto sign-out after 60 seconds idle")
+end
+
+local function playerInput(s)
+    local pin = s.page == "playerPin"
+    local amount = s.page == "playerAmount"
+    header(s)
+    card(s, "CARD  #"..s.id, pin and "Enter your 5-digit PIN" or money(s.balance),
+        nil, not pin and (s.name or "Unnamed") or nil)
+    local prompt = pin and "PIN" or amount and "Amount" or "To ID"
+    put(L, 8, prompt, white)
+    field(L+8, 8, width-8, s.input, pin and "_ _ _ _ _" or amount and "$0.00" or "Recipient card ID", pin)
+    local labels = {"1","2","3","4","5","6","7","8","9",amount and "." or "Clear","0","< Del"}
+    for i, label in ipairs(labels) do
+        local col = (i-1)%3
+        local x = math.floor(col*(width+1)/3)
+        local w = math.floor((col+1)*(width+1)/3)-x-1
+        button(label, L+x, 10+math.floor((i-1)/3), w, 1, label, i%2==0 and raised or surface, aqua)
+    end
+    pair(15, 3, {"cancel",pin and "Eject" or "Back"}, {"submit",pin and "Sign in" or amount and "Review" or "Next",mint,ink})
+    footer(s, pin and "Your PIN stays hidden" or amount and "Sending to card #"..s.target or "Enter the recipient's card ID")
+end
+
+local function playerWait(s)
+    header(s)
+    center(L, 8, width, "Waiting for the bank"..("."):rep(1+s.tick%3), mint)
+    footer(s, "Keep your card in the drive")
 end
 
 local function logView(s)
-    header(s, "Protokoll", "Start")
-    put(L, 3, "ZEIT   AKTION       ID", dim)
-    right(R, 3, "BETRAG", dim)
+    header(s, "Activity log", "Home")
+    put(L, 3, "TIME   ACTION     ID", dim)
+    right(R, 3, "AMOUNT", dim)
     for n = 1, s.perPage do
         local e = s.log[(s.pageNo-1)*s.perPage+n]
         if not e then break end
@@ -1393,27 +1525,29 @@ local function logView(s)
         put(L+6, y, e.admin and "*" or " ", fg)
         put(L+7, y, (verbs[e.type] or "-"):sub(1,10), fg)
         put(L+18, y, "#"..e.id, fg)
-        local suffix = e.result and e.amount and money(e.amount) or e.result and "OK" or "Fehler"
+        local suffix = e.result and e.amount and money(e.amount) or e.result and "OK" or "Failed"
         if #suffix > width - 20 - #e.id then suffix = "..."..suffix:sub(-(width-23-#e.id)) end
         right(R, y, suffix, fg)
     end
-    if #s.log == 0 then center(L, 9, width, "Keine Eintr\228ge", dim) end
+    if #s.log == 0 then center(L, 9, width, "No entries", dim) end
     pager(s)
-    footer(s, "* Admin    /    Neueste zuerst")
+    footer(s, "* Admin    /    Newest first")
 end
 
 local function maintenance(s)
-    header(s, "Wartung", "Start")
-    center(L, 3, width, "Bank-ID  #"..os.getComputerID(), aqua)
+    header(s, "Maintenance", "Home")
+    center(L, 3, width, "Bank ID  #"..os.getComputerID(), aqua)
     fill(L, 4, width, 7, surface)
-    center(L, 5, width, "Bankdienst beenden?", amber)
-    center(L, 7, width, "Die Automaten gehen offline.", white)
-    center(L, 9, width, "CraftOS gibt den Computer frei.", white)
-    pair(13, 3, {"cancel","Abbrechen"}, {"stop","Zu CraftOS",wine,rose})
-    footer(s, "Mit reboot die Bank neu starten")
+    center(L, 5, width, "Stop the bank service?", amber)
+    center(L, 7, width, "ATMs will go offline.", white)
+    center(L, 9, width, "The CraftOS shell will open.", white)
+    pair(13, 3, {"cancel","Cancel"}, {"stop","Open CraftOS",wine,rose})
+    footer(s, "Run reboot to restart the bank")
 end
 
 local screens = {login=login, home=home, wait=waiting, list=list, detail=detail,
+    playerIdle=playerIdle, playerAccount=playerAccount, playerPin=playerInput,
+    playerTarget=playerInput, playerAmount=playerInput, playerWait=playerWait,
     confirm=confirm, log=logView, cre=form, pin=form, tra=form, delete=form, rename=form,
     maintenance=maintenance}
 
@@ -1427,7 +1561,7 @@ return function(s)
     flash = s.flashUntil and s.tick < s.flashUntil and s.flash
     for y = 1, H do rows[y] = {(" "):rep(W), white:rep(W), base:rep(W)} end
     if W < 42 or H < 18 then
-        center(1, 1, W, "Mindestens 42 x 18 Zeichen", rose)
+        center(1, 1, W, "Minimum size 42 x 18 characters", rose)
     else
         screens[s.page](s)
         -- Short page transition which never blocks input.
@@ -1656,42 +1790,55 @@ local function install(...)
 local source, target = ...
 local files = {
     {"bankAPI.lua", "function adminRename"},
-    {"bankUI.lua", "ID oder Name suchen"},
+    {"bankUI.lua", "Search ID or name"},
     {"sha256.lua", "pbkdf2 = pbkdf2"},
     {"control.lua", "local function beginRename"},
     {"startup.lua", "bankAPI.broadcastAccounts"},
 }
 local bankID
-local function chooseLeaderboard()
-    write("Als startup.lua installieren? (j/n) > ")
-    local boot = read():lower()
-    assert(boot=="j" or boot=="y" or boot=="n", "Abgebrochen")
-    write("Computer-ID der Bank [6829] > ")
+local function chooseBank()
+    write("Bank computer ID [6829] > ")
     local input = read()
     if input == "" then input = "6829" end
-    assert(input:match("^%d+$") and tonumber(input)<=2147483647, "Ungueltige Bank-ID")
+    assert(input:match("^%d+$") and tonumber(input)<=2147483647, "Invalid bank ID")
     bankID = tostring(tonumber(input))
+end
+local function choosePlayer()
+    chooseBank()
+    files = {{"bankUI.lua","local function playerAccount"},
+        {"player.lua","casino_player_v1","/startup.lua"}}
+end
+local function chooseLeaderboard()
+    write("Install as startup.lua? (y/n) > ")
+    local boot = read():lower()
+    assert(boot=="j" or boot=="y" or boot=="n", "Canceled")
+    chooseBank()
     files = {{"leaderboard.lua", "casino_bank_names_v1", boot=="n" and "/leaderboard.lua" or "/startup.lua"}}
 end
 print("CASINO BANK  /  Installation")
 if target == "leaderboard" then
     chooseLeaderboard()
+elseif target == "player" then
+    choosePlayer()
 elseif type(source) ~= "function" then
-    print("1  Bankcomputer")
+    print("1  Bank computer")
     print("2  Leaderboard")
-    write("Auswahl > ")
+    print("3  Player terminal")
+    write("Choose > ")
     local choice = read()
     if choice == "2" then
         chooseLeaderboard()
+    elseif choice == "3" then
+        choosePlayer()
     elseif choice ~= "1" then
-        error("Abgebrochen", 0)
+        error("Canceled", 0)
     end
-    assert(http and http.get, "HTTP ist deaktiviert")
+    assert(http and http.get, "HTTP is disabled")
     source = function(name)
-        write("Pastebin-ID fuer "..name.." > ")
+        write("Pastebin ID for "..name.." > ")
         local input = read():gsub("^%s+", ""):gsub("%s+$", "")
         local id = input:match("pastebin%.com/raw/([%w]+)") or input:match("pastebin%.com/([%w]+)") or input:match("^([%w]+)$")
-        assert(id and #id==8, "Ungueltige Pastebin-ID")
+        assert(id and #id==8, "Invalid Pastebin ID")
         local response = assert(http.get("https://pastebin.com/raw/"..id))
         local data = response.readAll()
         response.close()
@@ -1704,14 +1851,14 @@ for _, file in ipairs(files) do
     local name, marker = file[1], file[2]
     file.path = file[3] or "/"..name
     file.data = source(name)
-    assert(file.data and file.data:find(marker, 1, true), "Falsche Datei: "..name)
-    if bankID then
+    assert(file.data and file.data:find(marker, 1, true), "Wrong file - "..name)
+    if bankID and name ~= "bankUI.lua" then
         local count
         file.data, count = file.data:gsub("bankServer%s*=%s*%d+", "bankServer = "..bankID, 1)
-        assert(count==1, "Bank-ID konnte nicht gesetzt werden")
+        assert(count==1, "Could not set the bank ID")
     end
     assert(load(file.data, "@"..name, "t", {}))
-    assert(not fs.isDir(file.path) and not fs.isReadOnly(file.path), "Nicht beschreibbar: "..file.path)
+    assert(not fs.isDir(file.path) and not fs.isReadOnly(file.path), "Cannot write to "..file.path)
 end
 
 local backup = "/casino-update-backup-"..tostring(os.epoch("utc"))
@@ -1742,13 +1889,17 @@ if not ok then
             if file.copy then fs.copy(file.copy, file.path) end
         end
     end
-    printError("Installation fehlgeschlagen: "..tostring(err))
-    printError("Sicherung: "..backup)
+    printError("Installation failed - "..tostring(err))
+    printError("Backup saved in "..backup)
     return
 end
-print("Installation abgeschlossen.")
-print("Sicherung: "..backup)
-print("Daten und Konten bleiben erhalten.")
-print("Diskette entfernen, dann reboot eingeben.")
+print("Installation complete.")
+print("Backup saved in "..backup)
+print("Accounts and data kept intact.")
+if files[1][1]=="bankUI.lua" then
+    print("Before reboot, run the following command")
+    print("set shell.allow_disk_startup false")
+end
+print("Remove the disk and type reboot.")
 end
 install(function(name) return files[name] end, "bank")
