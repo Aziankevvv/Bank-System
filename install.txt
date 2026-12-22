@@ -1,86 +1,98 @@
--- Casino bank and leaderboard updater for CC:Tweaked.
--- Upload this file to Pastebin, then run: pastebin run <installer-id>
--- Upload the four updated Lua files separately and enter their Pastebin IDs.
-
-local bankFiles = {
-  {label = 'bank-startup.lua', target = '/startup.lua', marker = 'broadcastAccountChanges'},
-  {label = 'bankAPI.lua', target = '/bankAPI.lua', marker = 'function removeAccount'},
-  {label = 'control.lua', target = '/control.lua', marker = 'Rename floppy'},
+-- CC:Tweaked. Run with Pastebin, via bank-downloader.lua, or as a bundled release.
+local source, target = ...
+local files = {
+    {"bankAPI.lua", "function adminRename"},
+    {"bankUI.lua", "ID oder Name suchen"},
+    {"sha256.lua", "pbkdf2 = pbkdf2"},
+    {"control.lua", "local function beginRename"},
+    {"startup.lua", "bankAPI.broadcastAccounts"},
 }
-local leaderboardFiles = {
-  {label = 'leaderboard.lua', target = '/leaderboard.lua', marker = 'casino_bank_accounts_v1'},
-}
-
-print('Casino updater')
-print('1 - Update bank computer')
-print('2 - Update leaderboard computer')
-write('Choose 1 or 2: ')
-local choice = read()
-local files
-if choice == '1' then
-  files = bankFiles
-elseif choice == '2' then
-  print('Is your leaderboard installed as startup.lua? (y/n)')
-  local answer = read():lower()
-  if answer ~= 'y' and answer ~= 'n' then error('Please enter y or n', 0) end
-  files = leaderboardFiles
-  if answer == 'y' then files[1].target = '/startup.lua' end
-else
-  error('No valid choice; nothing was changed', 0)
+local bankID
+local function chooseLeaderboard()
+    write("Als startup.lua installieren? (j/n) > ")
+    local boot = read():lower()
+    assert(boot=="j" or boot=="y" or boot=="n", "Abgebrochen")
+    write("Computer-ID der Bank [6829] > ")
+    local input = read()
+    if input == "" then input = "6829" end
+    assert(input:match("^%d+$") and tonumber(input)<=2147483647, "Ungueltige Bank-ID")
+    bankID = tostring(tonumber(input))
+    files = {{"leaderboard.lua", "casino_bank_names_v1", boot=="n" and "/leaderboard.lua" or "/startup.lua"}}
 end
-
-if not http or not http.get then
-  error('HTTP is disabled. Enable it in the ComputerCraft server settings.', 0)
-end
-
-print('Upload each updated file to Pastebin first.')
-print('Enter its new Pastebin ID or link when asked.')
-local downloads = {}
-for _, item in ipairs(files) do
-  write(item.label..': ')
-  local input = read():gsub('^%s+', ''):gsub('%s+$', '')
-  local id = input:match('pastebin%.com/raw/([%w]+)')
-    or input:match('pastebin%.com/([%w]+)')
-    or input:match('^([%w]+)$')
-  if not id or #id ~= 8 then error('Invalid Pastebin ID; nothing was changed', 0) end
-  local response, message = http.get('https://pastebin.com/raw/'..id)
-  if not response then error('Download failed: '..tostring(message)..'; nothing was changed', 0) end
-  local data = response.readAll()
-  response.close()
-  if not data or not data:find(item.marker, 1, true) then
-    error('Wrong or old file for '..item.label..'; nothing was changed', 0)
-  end
-  downloads[#downloads + 1] = {target = item.target, data = data}
-end
-
--- Never touch /saves, /atms, the lifecycle state, or leaderboard data.
-local backup = '/casino-update-backup-'..tostring(os.epoch('utc'))
-while fs.exists(backup) do backup = backup..'-1' end
-fs.makeDir(backup)
-local ok, err = pcall(function()
-  for _, item in ipairs(downloads) do
-    if fs.exists(item.target) then
-      if fs.isDir(item.target) or fs.isReadOnly(item.target) then
-        error('Cannot replace '..item.target)
-      end
-      fs.copy(item.target, fs.combine(backup, fs.getName(item.target)))
+print("CASINO BANK  /  Installation")
+if target == "leaderboard" then
+    chooseLeaderboard()
+elseif type(source) ~= "function" then
+    print("1  Bankcomputer")
+    print("2  Leaderboard")
+    write("Auswahl > ")
+    local choice = read()
+    if choice == "2" then
+        chooseLeaderboard()
+    elseif choice ~= "1" then
+        error("Abgebrochen", 0)
     end
-  end
-  for _, item in ipairs(downloads) do
-    local file = assert(fs.open(item.target, 'w'))
-    file.write(item.data)
-    file.close()
-  end
-end)
-
-if not ok then
-  printError('Update failed: '..tostring(err))
-  printError('Previous files copied before the error are in '..backup)
-  printError('Restore them from the backup before restarting.')
-  return
+    assert(http and http.get, "HTTP ist deaktiviert")
+    source = function(name)
+        write("Pastebin-ID fuer "..name.." > ")
+        local input = read():gsub("^%s+", ""):gsub("%s+$", "")
+        local id = input:match("pastebin%.com/raw/([%w]+)") or input:match("pastebin%.com/([%w]+)") or input:match("^([%w]+)$")
+        assert(id and #id==8, "Ungueltige Pastebin-ID")
+        local response = assert(http.get("https://pastebin.com/raw/"..id))
+        local data = response.readAll()
+        response.close()
+        return data
+    end
 end
 
-print('Update complete.')
-print('Old program files were saved in '..backup)
-print('Account and leaderboard data were not changed.')
-print('Restart this computer to use the update.')
+-- Validate everything before changing installed files. Only replace programs.
+for _, file in ipairs(files) do
+    local name, marker = file[1], file[2]
+    file.path = file[3] or "/"..name
+    file.data = source(name)
+    assert(file.data and file.data:find(marker, 1, true), "Falsche Datei: "..name)
+    if bankID then
+        local count
+        file.data, count = file.data:gsub("bankServer%s*=%s*%d+", "bankServer = "..bankID, 1)
+        assert(count==1, "Bank-ID konnte nicht gesetzt werden")
+    end
+    assert(load(file.data, "@"..name, "t", {}))
+    assert(not fs.isDir(file.path) and not fs.isReadOnly(file.path), "Nicht beschreibbar: "..file.path)
+end
+
+local backup = "/casino-update-backup-"..tostring(os.epoch("utc"))
+while fs.exists(backup) do backup = backup.."-1" end
+fs.makeDir(backup)
+local function deploy()
+    for i, file in ipairs(files) do
+        file.staged = fs.combine(backup, "new-"..i)
+        local f = assert(fs.open(file.staged, "w"))
+        f.write(file.data)
+        f.close()
+        if fs.exists(file.path) then
+            file.copy = fs.combine(backup, fs.getName(file.path))
+            fs.copy(file.path, file.copy)
+        end
+    end
+    for _, file in ipairs(files) do
+        if file.copy then fs.delete(file.path) end
+        file.changed = true
+        fs.move(file.staged, file.path)
+    end
+end
+local ok, err = pcall(deploy)
+if not ok then
+    for _, file in ipairs(files) do
+        if file.changed then
+            if fs.exists(file.path) then fs.delete(file.path) end
+            if file.copy then fs.copy(file.copy, file.path) end
+        end
+    end
+    printError("Installation fehlgeschlagen: "..tostring(err))
+    printError("Sicherung: "..backup)
+    return
+end
+print("Installation abgeschlossen.")
+print("Sicherung: "..backup)
+print("Daten und Konten bleiben erhalten.")
+print("Diskette entfernen, dann reboot eingeben.")

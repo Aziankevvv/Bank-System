@@ -1,17 +1,10 @@
---Made by Mavric on YouTube--
-
---do "pastebin run JPkppFZV"--
-print("Installing Bank server")
-sleep(1)
-fs.makeDir("/saves")
-fs.makeDir("/atms")
-shell.run("pastebin get mw0fcpvq startup.lua")
-shell.run("pastebin get 4U3LyfVh bankAPI.lua")
-shell.run("pastebin get 6udyg1Fu control.lua")
-shell.run("pastebin get vem35AgE json.lua")
-sleep(1)
-term.clear()
-term.setCursorPos(1,1)
-printError("Installed bank server, you can do CTRL+R to use the atm")
-printError("or edit startup, bankAPi, and control for settings.")
-printError("Got to Mavric on YouTube for more information.")
+-- Offline installer for CC:Tweaked. Keep install.txt and the five .lua files
+-- together on a data disk, or run the standalone release Bank-Setup.lua.
+local dir = fs.getDir(shell.getRunningProgram())
+local installer = assert(loadfile(fs.combine(dir, "install.txt")))
+installer(function(name)
+    local f = assert(fs.open(fs.combine(dir, name), "r"), "Fehlt: "..name)
+    local data = f.readAll()
+    f.close()
+    return data
+end)

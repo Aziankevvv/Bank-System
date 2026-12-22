@@ -55,7 +55,9 @@ local function accept(sender,e)
   if lifecycle and not lifecycle.active then return false end
   local p=db.players[key] or {account=e.account, games={}, wins=0, losses=0, draws=0, net=0}
   db.players[key]=p
-  if type(e.name)=='string' and e.name~='' and #e.name<=100 and (not p.nameTime or e.time>=p.nameTime) then
+  if lifecycle and lifecycle.name then
+    p.name=lifecycle.name
+  elseif type(e.name)=='string' and e.name~='' and #e.name<=100 and (not p.nameTime or e.time>=p.nameTime) then
     p.name=e.name:gsub('[%c]',' '); p.nameTime=e.time
   end
   if e.balance~=nil and (not p.balanceTime or e.time>=p.balanceTime) then p.balance=e.balance; p.balanceTime=e.time end
@@ -74,12 +76,15 @@ local function accountUpdate(sender,e)
   if sender~=CONFIG.bankServer or type(e)~='table' or not number(e.account) or
     e.account<0 or e.account%1~=0 or not number(e.revision) or
     not number(e.deletedAt) or e.deletedAt>e.revision or type(e.active)~='boolean' then return false end
+  if e.name~=nil and (not e.active or type(e.name)~='string' or #e.name>32 or
+      e.name:find('%c') or not e.name:find('%S')) then return false end
   local key=tostring(e.account)
   local old=db.accountLifecycle[key]
-  if old and e.revision<=old.revision then return false end
-  if not old or e.deletedAt>old.deletedAt then db.players[key]=nil end
-  db.accountLifecycle[key]={revision=e.revision,deletedAt=e.deletedAt,active=e.active}
-  save()
+  if old and (e.revision<=old.revision or e.deletedAt<old.deletedAt) then return false end
+  -- Renaming is not a new account. Remember names even before the first game.
+  if not e.active or e.deletedAt>(old and old.deletedAt or 0) then db.players[key]=nil end
+  db.accountLifecycle[key]={revision=e.revision,deletedAt=e.deletedAt,active=e.active,name=e.name}
+  if db.players[key] and e.name then db.players[key].name=e.name end
   return true
 end
 local page,selected=1,nil
@@ -105,7 +110,11 @@ local function button(x,y,width,height,title,bg,fg)
 end
 local function cash(n) if n==nil then return '?' end return string.format('%+.0f',n) end
 local function rate(w,l) if w+l==0 then return '--' end return string.format('%.0f%%',w*100/(w+l)) end
-local function cardName(p,room) return (p.name or 'Card'):sub(1,math.max(0,room)) end
+local function cardName(p,room)
+  local name=p.name or 'Ohne Namen'
+  if #name<=room then return name end
+  return name:sub(1,math.max(0,room-3))..'...'
+end
 local function list()
   local a={} for _,p in pairs(db.players) do a[#a+1]=p end
   table.sort(a,function(a,b) if a.net~=b.net then return a.net>b.net end return a.account<b.account end)
@@ -135,12 +144,12 @@ local function render()
   else
     local a=list(); local perPage=math.max(1,math.floor((H-6)/3)); local pages=math.max(1,math.ceil(#a/perPage))
     page=math.max(1,math.min(page,pages))
-    put(2,3,'RANK  /  CARD',colors.lightGray)
+    put(2,3,'RANK  /  NAME  /  ID',colors.lightGray)
     for slot=1,perPage do
       local index=(page-1)*perPage+slot; local p=a[index]; local y=4+(slot-1)*3
       if p then
         local bg=slot%2==0 and colors.gray or colors.black
-        local prefix='#'..index..' '; local suffix=' ['..p.account..']'
+        local prefix='#'..index..'  '; local suffix='  [ID '..p.account..']'
         local title=prefix..cardName(p,W-3-#prefix-#suffix)..suffix
         block(1,y,W,3,bg)
         put(2,y,title,index==1 and colors.yellow or colors.white,bg)
@@ -162,7 +171,16 @@ while true do
   if ev[1]=='rednet_message' and ev[4]==PROTOCOL then
     if accept(ev[2],ev[3]) then rednet.send(ev[2],ev[3].id,ACK); render() end
   elseif ev[1]=='rednet_message' and ev[4]=='casino_bank_accounts_v1' then
-    if accountUpdate(ev[2],ev[3]) then render() end
+    if accountUpdate(ev[2],ev[3]) then save(); render() end
+  elseif ev[1]=='rednet_message' and ev[4]=='casino_bank_names_v1' and
+      ev[2]==CONFIG.bankServer and type(ev[3])=='table' then
+    local changed=false
+    for _,entry in ipairs(ev[3]) do
+      if type(entry)=='table' and entry.deletedAt==0 and entry.name and accountUpdate(ev[2],entry) then
+        changed=true
+      end
+    end
+    if changed then save(); render() end
   elseif ev[1]=='monitor_touch' and ev[2]==monitorName then
     local x,y=ev[3],ev[4]
     if y>=H-2 then

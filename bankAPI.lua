@@ -1,193 +1,298 @@
---Bank server api v7--
+-- CC:Tweaked | Casino Bank
+-- Keep the two-line account format and the original ATM entry points.
+local lifecyclePath = "/bank_account_lifecycle"
+local pending = "/bank_pending"
+local maxCents = 99999999999999
 
--- Kept outside saves/: each entry records deletion even if the leaderboard is offline.
-local lifecyclePath = '/bank_account_lifecycle'
-local function loadLifecycle()
-    if not fs.exists(lifecyclePath) and fs.exists(lifecyclePath..'.bak') then
-        fs.move(lifecyclePath..'.bak', lifecyclePath)
+local function cardID(value)
+    if type(value) ~= "number" and type(value) ~= "string" then return end
+    local n = tonumber(value)
+    if n and n >= 0 and n <= 2147483647 and n % 1 == 0 then
+        local key = n == 0 and "0" or string.format("%.0f", n)
+        if type(value) == "number" or value == key then return key end
     end
-    if not fs.exists(lifecyclePath) then return {} end
-    local f = assert(fs.open(lifecyclePath, 'r'))
-    local data = f.readAll()
-    f.close()
-    local ok, state = pcall(textutils.unserialize, data)
-    assert(ok and type(state) == 'table', 'Account lifecycle data damaged; preserve it for recovery')
-    return state
 end
 
-local function saveLifecycle(state)
-    local f = assert(fs.open(lifecyclePath..'.new', 'w'))
-    f.write(textutils.serialize(state))
+-- Compare and add integer cents. Never round a fractional cent into a booking.
+local function cents(value)
+    if type(value) ~= "number" and type(value) ~= "string" then return end
+    local n = tonumber(value)
+    if not n or n ~= n or n < 0 or n > maxCents / 100 then return end
+    local rounded = math.floor(n * 100 + 0.5)
+    if math.abs(n - rounded / 100) > 0.00000001 then return end
+    return rounded
+end
+
+local function readText(path)
+    local f = assert(fs.open(path, "r"))
+    local text = f.readAll()
     f.close()
-    if fs.exists(lifecyclePath..'.bak') then fs.delete(lifecyclePath..'.bak') end
-    if fs.exists(lifecyclePath) then fs.move(lifecyclePath, lifecyclePath..'.bak') end
-    fs.move(lifecyclePath..'.new', lifecyclePath)
+    return text
+end
+
+local function writeText(path, text)
+    local f = assert(fs.open(path, "w"))
+    local ok, err = pcall(f.write, text)
+    f.close()
+    if not ok then error(err, 0) end
+end
+
+-- Stage all files (including both sides of a transfer) before publishing the
+-- commit marker. Recovery can replay a partially applied commit without adding
+-- the amount twice. No staged files are considered cards.
+local function recover()
+    if not fs.exists(pending) then return end
+    local entries = assert(textutils.unserialize(readText(pending)), "Invalid bank journal")
+    for _, entry in ipairs(entries) do
+        local path = entry.path
+        assert(path == lifecyclePath or path:match("^/saves/%d+$"), "Invalid journal path")
+        if entry.remove then
+            if fs.exists(path) then fs.delete(path) end
+        elseif fs.exists(path..".new") then
+            if fs.exists(path) then
+                if path == lifecyclePath then
+                    if fs.exists(path..".bak") then fs.delete(path..".bak") end
+                    fs.move(path, path..".bak")
+                else
+                    fs.delete(path)
+                end
+            end
+            fs.move(path..".new", path)
+        else
+            assert(fs.exists(path), "Missing staged account")
+        end
+    end
+    fs.delete(pending)
+end
+
+local function commit(changes)
+    local entries = {}
+    for i, change in ipairs(changes) do
+        if change.data then writeText(change.path..".new", change.data) end
+        entries[i] = {path = change.path, remove = not change.data}
+    end
+    writeText(pending..".new", textutils.serialize(entries))
+    fs.move(pending..".new", pending)
+    recover()
+end
+
+function init()
+    if not fs.exists("/saves") then fs.makeDir("/saves") end
+    if not fs.exists("/atms") then fs.makeDir("/atms") end
+    recover()
+    if not fs.exists(lifecyclePath) and fs.exists(lifecyclePath..".bak") then
+        fs.move(lifecyclePath..".bak", lifecyclePath)
+    end
 end
 
 function getLifecycle()
-    return loadLifecycle()
+    recover()
+    if not fs.exists(lifecyclePath) then return {} end
+    local state = textutils.unserialize(readText(lifecyclePath))
+    assert(type(state) == "table", "Invalid bank lifecycle")
+    return state
 end
 
-local function updateLifecycle(acc, active)
-    local state = loadLifecycle()
-    local key = tostring(acc)
-    local old = state[key] or {}
-    local revision = math.max(os.epoch('utc'), (old.revision or 0) + 1)
-    state[key] = {revision = revision, deletedAt = active and old.deletedAt or revision, active = active}
-    saveLifecycle(state)
-    -- The startup program also retries this state periodically while online.
-    pcall(rednet.broadcast, {account = tonumber(acc), revision = revision,
-        deletedAt = state[key].deletedAt, active = active}, 'casino_bank_accounts_v1')
+local function validName(name)
+    return type(name) == "string" and #name <= 32 and not name:find("%c") and name:find("%S")
 end
 
-function removeAccount(acc)
-    local id = tonumber(acc)
-    if not id or id < 0 or id % 1 ~= 0 or tostring(id) ~= tostring(acc) then
-        return false, 'Invalid card ID'
+-- Old leaderboard versions interpret a first lifecycle event as a deletion.
+-- Send pure names separately so an update never resets a current player's stats.
+local function publish(id, state, names)
+    local event = {account = tonumber(id), revision = state.revision,
+        deletedAt = state.deletedAt, active = state.active, name = state.name}
+    if state.deletedAt == 0 then
+        names[#names + 1] = event
+    else
+        rednet.broadcast(event, "casino_bank_accounts_v1")
     end
-    local path = 'saves/'..id
-    if not fs.exists(path) or fs.isDir(path) then return false, 'Account not found' end
-    -- Record first: a restart can never leave a deleted account without a notice.
-    updateLifecycle(id, false)
-    fs.delete(path)
-    return true, 'Account '..id..' removed'
 end
 
-function isAccount(acc, atm)
-    file = fs.open("saves/".. acc, "r")
-    if file ~= nil then
-        return true, "Account exists"
+function broadcastAccounts(states)
+    local names = {}
+    for id, state in pairs(states) do
+        publish(id, state, names)
+        if #names == 32 then
+            rednet.broadcast(names, "casino_bank_names_v1")
+            names = {}
+        end
     end
-    return false, "Not real id"
+    if #names > 0 then rednet.broadcast(names, "casino_bank_names_v1") end
+end
+
+local function saveLifecycle(changes, id, active, name)
+    local state = getLifecycle()
+    local old = state[id]
+    if active and not old and not name then
+        commit(changes)
+        return
+    end
+    local revision = math.max(os.epoch("utc"), (old and old.revision or 0) + 1)
+    local event = {revision = revision, deletedAt = active and (old and old.deletedAt or 0) or revision,
+        active = active, name = name}
+    state[id] = event
+    changes[#changes + 1] = {path = lifecyclePath, data = textutils.serialize(state)}
+    commit(changes)
+    -- startup.lua also retries for offline leaderboards.
+    pcall(broadcastAccounts, {[id] = event})
+end
+
+local function account(acc)
+    local id = cardID(acc)
+    if not id then return nil, "Invalid card ID" end
+    recover()
+    local path = "/saves/"..id
+    if not fs.exists(path) or fs.isDir(path) then return nil, "Account not found" end
+    local f = fs.open(path, "r")
+    if not f then return nil, "Invalid account data" end
+    local amount, pin = f.readLine(), f.readLine()
+    f.close()
+    local value = cents(amount)
+    if not value or not pin or pin == "" then return nil, "Invalid account data" end
+    return {id = id, value = value, pin = pin}
+end
+
+local function saved(a)
+    return {path = "/saves/"..a.id, data = string.format("%.2f\n%s\n", a.value / 100, a.pin)}
+end
+
+local function validPin(pin)
+    return type(pin) == "string" and pin:match("^%d%d%d%d%d$")
+end
+
+function create(acc, atm, pin, name)
+    local id = cardID(acc)
+    if not id then return false, "Invalid card ID" end
+    if not validPin(pin) then return false, "Invalid PIN" end
+    recover()
+    if fs.exists("/saves/"..id) then return false, "Already an account" end
+    if name and not validName(name) then return false, "Invalid name" end
+    saveLifecycle({saved({id = id, value = 0, pin = pin})}, id, true, name)
+    return true, acc
+end
+
+function isAccount(acc)
+    local a, err = account(acc)
+    if not a then return false, err end
+    return true, "Account exists"
 end
 
 function balance(acc, atm, pin)
-    file = fs.open("saves/".. acc, "r")
-    if file ~= nil then
-        local fileData = {}
-        local line = file.readLine()
-        repeat
-        table.insert(fileData, line)
-        line = file.readLine()
-        until line == nil
-        file.close()
-        if fileData[2] == pin then
-            return true, fileData[1]
-        else
-            return false, "Incorrect pin"
-        end
-    end
-    return false, "Not real id"
+    local a, err = account(acc)
+    if not a then return false, err end
+    if a.pin ~= pin then return false, "Incorrect pin" end
+    return true, tostring(a.value / 100)
 end
 
-function deposit(acc, amm, atm, pin)
-    file = fs.open("saves/".. acc, "r")
-    if file ~= nil then
-        local fileData = {}
-        local line = file.readLine()
-        repeat
-        table.insert(fileData,line)
-        line = file.readLine()
-        until line == nil
-        file.close()
-        if fileData[2] == pin then
-            fs.delete("saves/"..acc)
-            file = fs.open("saves/".. acc, "a")
-            local newBal = tonumber(fileData[1]) + amm
-            file.writeLine(newBal)
-            file.writeLine(fileData[2])
-            file.close()
-            return true, newBal
-        else
-            return false, "Incorrect pin"
-        end
-    end
-    return false, "Not a real id"
-end
-
-function withdraw(acc, amm, atm, pin)
-    file = fs.open("saves/".. acc, "r")
-    if file ~= nil then
-        local fileData = {}
-        local line = file.readLine()
-        repeat
-        table.insert(fileData,line)
-        line = file.readLine()
-        until line == nil
-        file.close()
-        if fileData[2] == pin then
-            if (tonumber(fileData[1]) - amm) >= 0 then
-                fs.delete("saves/".. acc)
-                file = fs.open("saves/".. acc, "a")
-                local newBal = tonumber(fileData[1]) - amm
-                file.writeLine(newBal)
-                file.writeLine(fileData[2])
-                file.close()
-                return true, newBal
-            else
-                return false, "Balance to low"
-            end
-        else
-            return false, "Incorrect pin"
-        end
-    end
-    return false, "Not a real id"
-end
-
-function transfer(acc, acc2, amm, atm, pin)
-    local suc, res = isAccount(acc, atm)
-    if (suc) then
-        local suc2, res2 = isAccount(acc2, atm)
-        if (suc2) then
-            local suc3, res3 = withdraw(acc, amm, atm, pin)
-            if (suc3) then
-                file = fs.open("saves/".. acc2, "r")
-                if file ~= nil then
-                    local fileData = {}
-                    local line = file.readLine()
-                    repeat
-                    table.insert(fileData,line)
-                    line = file.readLine()
-                    until line == nil
-                    file.close()
-                    fs.delete("saves/".. acc2)
-                    file = fs.open("saves/".. acc2, "a")
-                    file.writeLine(tonumber(fileData[1]) + amm)
-                    file.writeLine(fileData[2])
-                    file.close()
-                    return true, res3
-                else
-                    local suc4, res4 = deposit(acc, amm, pin)
-                    if (suc4) then
-                        return false, "Transfer refund successful"
-                    else
-                        return false, "Transfer refund failed: ".. res4
-                    end
-                end
-            else
-                return false, res3
-            end
-        else
-            return false, "Payee not real id"
-        end
+local function book(a, action, amount, target)
+    local delta = cents(amount)
+    if not delta or delta == 0 then return false, "Invalid amount" end
+    if action == "dep" then
+        a.value = a.value + delta
+    elseif action == "wit" or action == "tra" then
+        if delta > a.value then return false, "Balance to low" end
+        a.value = a.value - delta
     else
-        return false, "Payor not real id"
+        return false, "Invalid action"
     end
+    if a.value > maxCents then return false, "Balance limit" end
+    local changes = {saved(a)}
+    if action == "tra" then
+        local other, err = account(target)
+        if not other then return false, err end
+        if other.id == a.id then return false, "Same account" end
+        other.value = other.value + delta
+        if other.value > maxCents then return false, "Balance limit" end
+        changes[2] = saved(other)
+    end
+    commit(changes)
+    return true, a.value / 100
 end
 
-function create(acc, atm, pin)
-    file = fs.open("saves/".. acc, "r")
-    if file == nil then
-        file = fs.open("saves/".. acc, "a")
-        file.writeLine(0)
-        file.writeLine(pin)
-		file.close()
-        -- Re-enable a previously removed ID while retaining its deletion time.
-        local previous = loadLifecycle()[tostring(acc)]
-        if previous then updateLifecycle(acc, true) end
-        return true, acc
-    else
-        file.close()
-        return false, "Already an account"
+-- ATM requests always require the actual PIN, including when an admin is logged in.
+local function authenticated(acc, pin, action, amount, target)
+    local a, err = account(acc)
+    if not a then return false, err end
+    if a.pin ~= pin then return false, "Incorrect pin" end
+    return book(a, action, amount, target)
+end
+
+function deposit(acc, amount, atm, pin)
+    return authenticated(acc, pin, "dep", amount)
+end
+
+function withdraw(acc, amount, atm, pin)
+    return authenticated(acc, pin, "wit", amount)
+end
+
+function transfer(acc, target, amount, atm, pin)
+    return authenticated(acc, pin, "tra", amount, target)
+end
+
+-- Local console only. Never return credentials or dispatch these over Rednet.
+function adminBalance(acc)
+    local a, err = account(acc)
+    if not a then return nil, err end
+    return a.value / 100
+end
+
+function adminName(acc)
+    local id = cardID(acc)
+    if not id then return nil end
+    local state = getLifecycle()[id]
+    -- A reissued card must never import the previous holder's disk label.
+    return state and state.active and state.name or nil, state == nil
+end
+
+function adminRename(acc, name)
+    if not validName(name) then return false, "Invalid name" end
+    local a, err = account(acc)
+    if not a then return false, err end
+    saveLifecycle({}, a.id, true, name)
+    return true
+end
+
+function listAccounts()
+    local states = getLifecycle()
+    local cards, total, skipped = {}, 0, 0
+    for _, name in ipairs(fs.list("/saves")) do
+        if cardID(name) and not fs.isDir("/saves/"..name) then
+            local a = account(name)
+            if a then
+                local state = states[name]
+                cards[#cards + 1] = {id = tonumber(name), balance = a.value / 100,
+                    name = state and state.active and state.name or nil}
+                total = total + a.value
+            else
+                skipped = skipped + 1
+            end
+        end
     end
+    table.sort(cards, function(a, b) return a.id < b.id end)
+    return cards, total / 100, skipped
+end
+
+function adminBook(acc, expected, action, amount, target)
+    local a, err = account(acc)
+    if not a then return false, err end
+    if a.value ~= cents(expected) then return false, "Balance changed" end
+    return book(a, action, amount, target)
+end
+
+function adminSetPin(acc, pin)
+    if not validPin(pin) then return false, "Invalid PIN" end
+    local a, err = account(acc)
+    if not a then return false, err end
+    a.pin = pin
+    commit({saved(a)})
+    return true, tonumber(a.id)
+end
+
+function removeAccount(acc, expected)
+    local a, err = account(acc)
+    if not a then return false, err end
+    if expected ~= nil and a.value ~= cents(expected) then return false, "Balance changed" end
+    saveLifecycle({{path = "/saves/"..a.id}}, a.id, false)
+    return true, tonumber(a.id)
 end

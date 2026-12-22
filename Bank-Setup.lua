@@ -1,0 +1,1754 @@
+-- Casino Bank | CC:Tweaked | Offline-Installation
+local files = {
+    ["startup.lua"] = [====[
+-- Casino Bank | CC:Tweaked
+local config = {
+    drive = "bottom",
+    modem = "top",
+    idleSeconds = 300,
+    enableLogging = true,
+    monitorScale = 0.5,
+    expenseAccount = false,
+    -- Optional: only accept these ATM and game computer IDs, e.g. {[12]=true,[14]=true}
+    trustedComputers = nil,
+    allowATMCreation = true, -- Set false to issue accounts exclusively at this console.
+}
+
+assert(os.loadAPI("/bankAPI.lua"), "bankAPI.lua fehlt")
+bankAPI.init()
+
+-- Only preselected fields are logged. Never serialize requests, PINs or passwords.
+local function log(entry)
+    if not config.enableLogging then return true end
+    return pcall(function()
+        entry.date = os.date("%Y-%m-%d %H:%M:%S")
+        local line = textutils.serializeJSON(entry)
+        if fs.exists("/log") and fs.getSize("/log") > 64000 then
+            if fs.exists("/log.old") then fs.delete("/log.old") end
+            fs.move("/log", "/log.old")
+        end
+        local f = assert(fs.open("/log", "a"))
+        local ok = pcall(f.writeLine, line)
+        f.close()
+        assert(ok)
+    end)
+end
+
+local function validNumber(n)
+    return type(n) == "number" and n >= 0 and n < math.huge
+end
+
+local function recordAtm(sender, amount, ratio, name)
+    amount, ratio = tonumber(amount), tonumber(ratio)
+    if not validNumber(amount) or not validNumber(ratio) or type(name) ~= "string"
+        or #name > 100 or name == "" or name:find("%c") then return false end
+    local f = fs.open("/atms/"..sender, "w")
+    if not f then return false end
+    f.writeLine(tostring(amount))
+    f.writeLine(tostring(ratio))
+    f.writeLine(name)
+    f.close()
+    return true
+end
+
+local function inventory()
+    local total, coins = 0, {}
+    for _, id in ipairs(fs.list("/atms")) do
+        if id:match("^%d+$") and not fs.isDir("/atms/"..id) then
+            local f = fs.open("/atms/"..id, "r")
+            if f then
+                local count, ratio, name = tonumber(f.readLine()), tonumber(f.readLine()), f.readLine()
+                f.close()
+                if validNumber(count) and validNumber(ratio) and name then
+                    total = total + count * ratio
+                    coins[name] = (coins[name] or 0) + count
+                end
+            end
+        end
+    end
+    return total, coins
+end
+
+-- The optional public monitor only displays aggregate statistics.
+local function showTotals(total, count, stored, coins)
+    local m = peripheral.find("monitor")
+    if not m then return end
+    m.setTextScale(config.monitorScale)
+    local w, h = m.getSize()
+    local function row(y, text, col, bg)
+        if y > h then return end
+        m.setBackgroundColor(bg or colors.black)
+        m.setTextColor(col or colors.white)
+        m.setCursorPos(1, y)
+        m.write((text..(" "):rep(w)):sub(1, w))
+    end
+    m.setBackgroundColor(colors.black)
+    m.clear()
+    row(1, " CASINO BANK", colors.black, colors.lime)
+    row(2, (" Bestand  $%.2f"):format(stored), colors.lightBlue)
+    row(3, (" Karten   $%.2f"):format(total))
+    row(4, (config.expenseAccount and " Gewinn   $%.2f" or " Differenz $%.2f"):format(stored-total),
+        stored >= total and colors.lime or colors.red)
+    row(6, " INVENTAR  /  "..count.." KARTEN", colors.white, colors.gray)
+    local y = 7
+    for name, quantity in pairs(coins) do
+        row(y, " "..quantity.." x "..name)
+        y = y + 1
+    end
+end
+
+local function refreshMonitor()
+    if not peripheral.find("monitor") then return end
+    local cards, total = bankAPI.listAccounts()
+    showTotals(total, #cards, inventory())
+end
+
+local function broadcastAccountChanges()
+    bankAPI.broadcastAccounts(bankAPI.getLifecycle())
+end
+
+-- Explicit protocol whitelist. Claims such as atm="server" never grant admin rights.
+local coinIndex = {bal = 5, cre = 5, dep = 6, wit = 6, tra = 7}
+local function dispatch(msg)
+    local op = msg[1]
+    if op == "bal" then return bankAPI.balance(msg[2], msg[3], msg[4]) end
+    if op == "dep" then return bankAPI.deposit(msg[2], msg[3], msg[4], msg[5]) end
+    if op == "wit" then return bankAPI.withdraw(msg[2], msg[3], msg[4], msg[5]) end
+    if op == "tra" then return bankAPI.transfer(msg[2], msg[3], msg[4], msg[5], msg[6]) end
+    if op == "cre" and config.allowATMCreation then return bankAPI.create(msg[2], msg[3], msg[4]) end
+    return false, "Admin only"
+end
+
+local function serveBank(sender, msg)
+    if type(msg) ~= "table" or not coinIndex[msg[1]] or not validNumber(sender) or sender % 1 ~= 0 then return end
+    if config.trustedComputers and not config.trustedComputers[sender] then return end
+    local op, i = msg[1], coinIndex[msg[1]]
+    local ok, success, result = pcall(dispatch, msg)
+    if not ok then success, result = false, "Storage error" end
+    rednet.send(sender, {op.."R", success, result}, "banking")
+    local entry = {type = op, atmId = sender, result = success, response = result,
+        account = tonumber(msg[2]), deltaCal = false}
+    if op == "tra" then entry.account2 = tonumber(msg[3]) end
+    if i > 5 then entry.amount = tonumber(msg[i - 3]) end
+    if recordAtm(sender, msg[i], msg[i + 1], msg[i + 2]) then
+        local stored, coins = inventory()
+        local cards, total = bankAPI.listAccounts()
+        entry.deltaCal, entry.delta, entry.profit = true, stored - total, config.expenseAccount
+        pcall(showTotals, total, #cards, stored, coins)
+    elseif success and op ~= "bal" then
+        pcall(refreshMonitor)
+    end
+    log(entry)
+    if success and op ~= "bal" then os.queueEvent("bank_changed") end
+end
+
+local function connect()
+    config.online = false
+    if peripheral.getType(config.modem) == "modem" then
+        local ok = pcall(rednet.open, config.modem)
+        config.online = ok and rednet.isOpen(config.modem)
+    end
+end
+
+connect()
+pcall(refreshMonitor)
+local function audit(entry)
+    entry.admin = true
+    local ok = log(entry)
+    pcall(refreshMonitor)
+    return ok
+end
+
+-- One foreground console. Network and animation events continue during text
+-- input, authentication and confirmation. Ctrl+T locks instead of opening a shell.
+local console = dofile("/control.lua")(config, audit)
+local broadcast = os.startTimer(0.1)
+while true do
+    local event, a, b, c = os.pullEventRaw()
+    if event == "rednet_message" and c == "banking" then
+        local ok = pcall(serveBank, a, b)
+        if not ok then console("bank_error") end
+    elseif event == "timer" and a == broadcast then
+        if config.online then pcall(broadcastAccountChanges) end
+        broadcast = os.startTimer(3)
+    else
+        if event == "peripheral" or event == "peripheral_detach" or event == "monitor_resize" then
+            connect()
+            pcall(refreshMonitor)
+        end
+        if console(event, a, b, c) == "stop" then
+            if config.online then rednet.close(config.modem) end
+            if term.isColor() then
+                for i = 0, 15 do term.setPaletteColor(2^i, term.nativePaletteColor(2^i)) end
+            end
+            term.setCursorBlink(false)
+            term.setBackgroundColor(colors.black)
+            term.setTextColor(colors.white)
+            term.clear()
+            term.setCursorPos(1, 1)
+            print("Bank gestoppt. Neustart mit reboot.")
+            return
+        end
+    end
+end
+]====],
+    ["control.lua"] = [====[
+-- Local admin console. Rednet packets never enter this state machine.
+local draw = dofile("/bankUI.lua")
+local sha256 = dofile("/sha256.lua")
+local adminFile = "/bank_admin"
+local rounds = 10000
+local function now() return os.epoch("utc") end
+
+local function verify(password, setup, progress)
+    local salt, saved
+    if setup then
+        salt = ("%d-%.0f-%d-%d"):format(os.getComputerID(), now(), math.random(1000000000), math.random(1000000000))
+    else
+        local f = assert(fs.open(adminFile, "r"))
+        salt, saved = f.readLine(), f.readLine()
+        f.close()
+        assert(salt and saved and #saved == 64, "Admin file damaged")
+    end
+    local hash = sha256.pbkdf2(password, salt, rounds, progress)
+    local hex = hash:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    if not setup then return hex == saved end
+    assert(not fs.exists(adminFile))
+    local f = assert(fs.open(adminFile..".new", "w"))
+    f.writeLine(salt)
+    f.writeLine(hex)
+    f.close()
+    fs.move(adminFile..".new", adminFile)
+    return true
+end
+
+-- Project older logs onto an explicit set of display fields. Legacy logs
+-- may contain PINs, so never display a raw line, even when decoding fails.
+local function history()
+    local entries = {}
+    for _, path in ipairs({"/log.old", "/log"}) do
+        if fs.exists(path) then
+            local file = fs.open(path, "r")
+            if file then
+                while true do
+                    local line = file.readLine()
+                    if not line then break end
+                    local ok, e = pcall(textutils.unserializeJSON, line)
+                    if ok and type(e) == "table" and type(e.type) == "string" then
+                        local id = tostring(e.account)
+                        local amount = tonumber(e.amount)
+                        entries[#entries+1] = {
+                            id = id:match("^%d+$") and id:sub(1,10) or "?",
+                            time = tostring(e.date):match("%d%d:%d%d") or "--:--",
+                            type = e.type, result = e.result == true, admin = e.admin == true,
+                            amount = amount and amount >= 0 and amount < 1e12 and amount or nil,
+                        }
+                    end
+                end
+                file.close()
+            end
+        end
+    end
+    local newest = {}
+    for i = #entries, 1, -1 do newest[#newest+1] = entries[i] end
+    return newest
+end
+
+local messages = {
+    ["Account not found"]="Konto nicht gefunden",
+    ["Invalid account data"]="Kontodatei pr\252fen",
+    ["Already an account"]="Konto existiert bereits",
+    ["Invalid PIN"]="PIN muss 5 Ziffern haben",
+    ["Invalid amount"]="Betrag pr\252fen",
+    ["Invalid card ID"]="Ung\252ltige Karten-ID",
+    ["Invalid name"]="Name mit 1 bis 32 Zeichen eingeben",
+    ["Balance to low"]="Guthaben reicht nicht",
+    ["Balance limit"]="Guthaben zu hoch",
+    ["Same account"]="Anderes Zielkonto w\228hlen",
+    ["Balance changed"]="Saldo ge\228ndert. Bitte erneut pr\252fen.",
+}
+
+return function(config, audit)
+    local drive = config.drive
+    local s, buttons, checking, blockedUntil = {}, {}, nil, 0
+    local timer = os.startTimer(0.13)
+    local function notice(text, problem)
+        s.message, s.problem, s.untilTime = text, problem, now() + 4000
+    end
+    local function fail(key)
+        notice(messages[key] or key, true)
+    end
+    local function page(name, input)
+        s.page, s.input, s.entered = name, input or "", s.tick
+        s.focus, s.message, s.first, s.flash = nil, nil, nil, nil
+    end
+    local function lock()
+        checking = nil
+        s = {setup = not fs.exists(adminFile), unlocked = false, tick = 0, last = now()}
+        page("login")
+    end
+    local function diskID()
+        if peripheral.getType(drive) ~= "drive" then return nil end
+        return disk.getID(drive)
+    end
+    local function updateDrive()
+        s.driveName = drive
+        s.drive = peripheral.getType(drive) == "drive"
+        s.disk = diskID()
+        s.diskName = s.disk and (bankAPI.adminName(s.disk) or disk.getLabel(drive)) or nil
+    end
+    local function diskName(id)
+        if not id or diskID() ~= id then return nil end
+        local label = disk.getLabel(drive)
+        if label and not label:find("%c") and #label <= 32 then
+            return label:match("^%s*(%S.-)%s*$")
+        end
+    end
+    local function syncLabel(id, name)
+        if diskID() ~= id then return false end
+        if disk.getLabel(drive) == name then return true end
+        local ok = pcall(disk.setLabel, drive, name)
+        return ok and diskID() == id and disk.getLabel(drive) == name
+    end
+    local function paginate()
+        local _, h = term.getSize()
+        s.perPage = math.max(1, h - 9)
+        local count = s.page == "list" and #s.filtered or #s.log
+        s.pages = math.max(1, math.ceil(count / s.perPage))
+        s.pageNo = math.min(s.pages, math.max(1, s.pageNo))
+    end
+    local function filter()
+        s.filtered = {}
+        local query = s.input:lower()
+        for _, item in ipairs(s.cards) do
+            if tostring(item.id):find(query, 1, true) or
+                (item.name and item.name:lower():find(query, 1, true)) then
+                s.filtered[#s.filtered+1] = item
+            end
+        end
+        if s.byMoney then
+            table.sort(s.filtered, function(a,b)
+                if a.balance == b.balance then return a.id < b.id end
+                return a.balance > b.balance
+            end)
+        end
+        paginate()
+    end
+    local function refresh()
+        s.cards, s.total, s.skipped = bankAPI.listAccounts()
+        if s.page == "list" then filter() end
+    end
+    local function home()
+        s.id, s.physical, s.amount, s.target, s.balance = nil, false, nil, nil, nil
+        s.name, s.renameList, s.renameOrigin = nil, nil, nil
+        s.query, s.pageNo, s.log, s.filtered = "", 1, nil, nil
+        page("home")
+        updateDrive()
+        refresh()
+    end
+    local function openList()
+        s.physical, s.id, s.name = false, nil, nil
+        page("list", s.query)
+        refresh()
+    end
+    local function detail(input)
+        local balance, reason = bankAPI.adminBalance(s.id)
+        if not balance then
+            if s.physical then home() else openList() end
+            fail(reason)
+            return
+        end
+        s.balance, s.amount, s.target = balance, nil, nil
+        s.name = bankAPI.adminName(s.id)
+        page("detail", input)
+    end
+    local function scan(create)
+        updateDrive()
+        if not s.disk then
+            s.create = create
+            page("wait")
+            if s.drive and disk.isPresent(drive) then
+                fail("Bitte eine Diskette einlegen")
+            end
+            return
+        end
+        s.id, s.physical = s.disk, true
+        local balance, reason = bankAPI.adminBalance(s.id)
+        local stored, canImport = bankAPI.adminName(s.id)
+        local label = canImport and diskName(s.id) or nil
+        if balance then
+            if label then bankAPI.adminRename(s.id, label) end
+            detail()
+            if stored and not syncLabel(s.id, stored) then
+                fail("Diskettenname konnte nicht gesetzt werden")
+            elseif create then notice("Konto existiert bereits") end
+        elseif reason == "Account not found" then
+            s.name = label
+            page("cre")
+        else
+            home()
+            fail(reason)
+        end
+    end
+    local function checkCard()
+        if not s.physical or diskID() == s.id then return true end
+        home()
+        fail("Karte gewechselt. Vorgang abgebrochen.")
+        return false
+    end
+    local function back()
+        if s.page == "login" then
+            if not checking then page("login") end
+        elseif s.page == "detail" and not s.physical then
+            openList()
+        elseif s.page == "confirm" or s.page == "tra" then
+            detail(s.original)
+        elseif s.page == "rename" and s.renameOrigin == "list" then
+            openList()
+        elseif s.page == "pin" or s.page == "delete" or (s.page == "rename" and s.renameOrigin == "detail") then
+            detail()
+        else
+            home()
+        end
+    end
+
+    local function authenticate()
+        if now() < blockedUntil then fail("Kurz warten und erneut versuchen") return end
+        local password = s.input
+        if s.setup and not s.first then
+            if #password < 8 or not password:find("%S") then fail("Mindestens 8 Zeichen") return end
+            s.first, s.input, s.message = password, "", nil
+            return
+        end
+        if s.setup and password ~= s.first then
+            page("login")
+            fail("Passw\246rter stimmen nicht \252berein")
+            return
+        end
+        s.input, s.first, s.progress, s.message = "", nil, 0, nil
+        checking = coroutine.create(function()
+            return verify(password, s.setup, function(i)
+                if i % 100 == 0 then coroutine.yield(i / rounds) end
+            end)
+        end)
+        os.queueEvent("bank_auth")
+    end
+    local function stepAuth()
+        local ok, result = coroutine.resume(checking)
+        if not ok then
+            lock()
+            fail("Admin-Datei pr\252fen")
+        elseif coroutine.status(checking) ~= "dead" then
+            s.progress = result
+            os.queueEvent("bank_auth")
+        else
+            checking, s.progress = nil, nil
+            if result then
+                s.unlocked, s.setup, s.last = true, false, now()
+                home()
+                if s.disk then scan(false) end
+            else
+                blockedUntil = now() + 2000
+                fail("Passwort falsch")
+            end
+        end
+    end
+
+    local function record(kind, label)
+        local ok = audit({type = kind, account = s.id, account2 = s.target,
+            amount = s.amount, before = s.balance, result = true})
+        if kind == "delete" then
+            if s.physical then home() else openList() end
+        elseif kind == "rename" and s.renameOrigin == "home" then
+            home()
+        else
+            detail()
+        end
+        if ok then notice(label) else fail("Gespeichert, aber Log nicht verf\252gbar") end
+    end
+    local function savePin()
+        if not s.input:match("^%d%d%d%d%d$") then fail("Invalid PIN") return end
+        if not s.first then
+            s.first, s.input, s.message = s.input, "", nil
+        elseif s.first ~= s.input then
+            page(s.page)
+            fail("PINs stimmen nicht \252berein")
+        else
+            local ok, reason
+            if s.page == "cre" then
+                ok, reason = bankAPI.create(s.id, "server", s.input, s.name)
+            else
+                ok, reason = bankAPI.adminSetPin(s.id, s.input)
+            end
+            s.first, s.input = nil, ""
+            if ok then
+                record(s.page, s.page == "cre" and "Konto angelegt" or "PIN ge\228ndert")
+            else
+                if reason == "Already an account" then detail() end
+                fail(reason)
+            end
+        end
+    end
+    local function amount()
+        local n = tonumber((s.input:gsub(",", ".")))
+        if n and n > 0 and n < 1e12 then return n end
+    end
+    local function prepare(action)
+        local n = amount()
+        if not n then fail("Positiven Betrag eingeben") return end
+        if action ~= "dep" and n > s.balance then fail("Balance to low") return end
+        if action == "dep" and s.balance + n >= 1e12 then fail("Balance limit") return end
+        s.original, s.expected, s.action, s.amount = s.input, s.balance, action, n
+        page(action == "tra" and "tra" or "confirm")
+    end
+    local function beginRename(origin)
+        s.renameOrigin = origin
+        if origin == "home" then
+            if not s.disk then
+                s.renameList = true
+                openList()
+                return
+            end
+            if diskID() ~= s.disk then home() fail("Karte erneut einlegen") return end
+            s.id, s.physical = s.disk, true
+            s.balance = bankAPI.adminBalance(s.id)
+            s.name = bankAPI.adminName(s.id) or diskName(s.id)
+        end
+        page("rename")
+    end
+    local function rename()
+        local name = s.input:match("^%s*(%S.-)%s*$")
+        if not name then fail("Invalid name") return end
+        -- An unissued floppy can still be labelled before creating its account.
+        if s.balance == nil then
+            if syncLabel(s.id, name) then record("rename", "Karte umbenannt")
+            else fail("Umbenennen fehlgeschlagen") end
+            return
+        end
+        local ok, err = bankAPI.adminRename(s.id, name)
+        if not ok then fail(err) return end
+        local present = diskID() == s.id
+        local synced = present and syncLabel(s.id, name)
+        s.renameList = false
+        if not tostring(s.id):find(s.query, 1, true) and not name:lower():find(s.query:lower(), 1, true) then
+            s.query, s.pageNo = "", 1
+        end
+        record("rename", synced and "Karte umbenannt" or "Name gespeichert. Karte sp\228ter einlegen.")
+        if present and not synced then fail("Name gespeichert. Diskette pr\252fen.") end
+    end
+    local function submit()
+        if s.page == "login" then
+            authenticate()
+        elseif s.page == "cre" or s.page == "pin" then
+            savePin()
+        elseif s.page == "tra" then
+            local id = tonumber(s.input)
+            if id == s.id then fail("Same account") return end
+            local ok, err = bankAPI.isAccount(id)
+            if not ok then fail(err) return end
+            s.target = id
+            s.targetName = bankAPI.adminName(id)
+            page("confirm")
+        elseif s.page == "confirm" then
+            local ok, res = bankAPI.adminBook(s.id, s.expected, s.action, s.amount, s.target)
+            if ok then
+                record(s.action, "Buchung gespeichert")
+            else
+                detail(s.original)
+                fail(res)
+            end
+        elseif s.page == "delete" then
+            if s.input ~= "DELETE" then fail("Zum L\246schen DELETE eingeben") return end
+            local ok, res = bankAPI.removeAccount(s.id, s.balance)
+            if ok then record("delete", "Konto gel\246scht") else detail() fail(res) end
+        elseif s.page == "rename" then
+            rename()
+        end
+    end
+
+    local function activate(id)
+        s.flash, s.flashUntil = id, s.tick + 2
+        if id == "lock" then lock() return end
+        if id == "back" or id == "cancel" or id == "backWait" then back() return end
+        if not checkCard() then return end
+        if id == "submit" then submit() return end
+        if not s.unlocked then return end
+        if id == "scan" or id == "create" then
+            scan(id == "create")
+        elseif id == "list" then
+            openList()
+        elseif id == "log" then
+            page("log")
+            s.log, s.pageNo = history(), 1
+            paginate()
+        elseif id == "stop" and s.page == "maintenance" then
+            s.stop = true
+        elseif id == "eject" then
+            if diskID() == s.disk then disk.eject(drive) end
+            home()
+        elseif id == "rename" then
+            beginRename(s.page)
+        elseif id == "sort" then
+            s.byMoney, s.pageNo = not s.byMoney, 1
+            filter()
+        elseif id == "next" or id == "prev" then
+            s.pageNo = s.pageNo + (id == "next" and 1 or -1)
+            paginate()
+        elseif id:match("^id%d+$") then
+            s.query, s.id, s.physical = s.input, tonumber(id:sub(3)), false
+            detail()
+            if s.renameList and s.page == "detail" then beginRename("list") end
+        elseif id == "pin" or id == "delete" then
+            page(id)
+        elseif id == "dep" or id == "wit" or id == "tra" then
+            prepare(id)
+        elseif id == "clear" then
+            s.input, s.message = "", nil
+        elseif id:match("^add%d$") then
+            local i = tonumber(id:sub(4))
+            local n = i == 5 and s.balance or (amount() or 0) + ({10,50,100,500})[i]
+            if n >= 1e12 then fail("Balance limit") return end
+            s.input, s.message = string.format("%.2f",n):gsub("%.",","), nil
+        end
+    end
+
+    local function edit(text)
+        if s.page == "login" then
+            if #text > 64 or text:find("%c") then fail("Maximal 64 Zeichen") return end
+        elseif s.page == "detail" then
+            text = text:gsub("%.", ",")
+            local whole = text:match("^(%d*),?%d?%d?$")
+            if not whole or #whole > 12 then fail("Betrag mit maximal 2 Dezimalstellen") return end
+        elseif s.page == "cre" or s.page == "pin" then
+            if #text > 5 or text:find("%D") then fail("Invalid PIN") return end
+        elseif s.page == "tra" then
+            if #text > 10 or text:find("%D") then fail("Invalid card ID") return end
+        elseif s.page == "rename" or s.page == "list" then
+            if #text > 32 or text:find("%c") then fail("Maximal 32 Zeichen") return end
+        elseif s.page == "delete" then
+            if #text > 6 then return end
+        else
+            return
+        end
+        s.input, s.focus, s.message = text, nil, nil
+        if s.page == "list" then s.pageNo = 1 filter() end
+    end
+
+    local function defaultAction()
+        if s.page == "home" then return "scan" end
+        if s.page == "detail" then return "dep" end
+        if s.page == "list" then
+            local item = s.filtered[(s.pageNo-1)*s.perPage+1]
+            if s.input ~= "" then
+                for _, card in ipairs(s.filtered) do
+                    if tostring(card.id) == s.input then return "id"..card.id end
+                end
+            end
+            return item and "id"..item.id or "sort"
+        end
+        if s.page == "log" or s.page == "wait" or s.page == "maintenance" then return "back" end
+        return "submit"
+    end
+
+    local function navigate(key)
+        local current, index
+        for i, b in ipairs(buttons) do
+            if b.id == s.focus then current, index = b, i break end
+        end
+        if not current then s.focus = defaultAction() return end
+        if key == keys.tab then s.focus = buttons[index % #buttons + 1].id return end
+        local best = math.huge
+        for _, b in ipairs(buttons) do
+            local dx = (b.x + b.w/2) - (current.x + current.w/2)
+            local dy = (b.y + b.h/2) - (current.y + current.h/2)
+            local horizontal = key == keys.left or key == keys.right
+            local forward = horizontal and dx or dy
+            if key == keys.left or key == keys.up then forward = -forward end
+            local cost = forward + math.abs(horizontal and dy*12 or dx/4)
+            if forward > 0 and cost < best then s.focus, best = b.id, cost end
+        end
+    end
+
+    local function input(event, a, b, c)
+        s.last = now()
+        if event == "mouse_click" and a == 1 then
+            s.focus = nil
+            for _, item in ipairs(buttons) do
+                if b >= item.x and b < item.x+item.w and c >= item.y and c < item.y+item.h then
+                    activate(item.id)
+                    return
+                end
+            end
+        elseif event == "mouse_scroll" and (s.page == "list" or s.page == "log") then
+            s.focus = nil
+            activate(a == 1 and "next" or "prev")
+        elseif event == "char" or event == "paste" then
+            edit(s.input..a)
+        elseif event == "key" then
+            if a == keys.backspace then
+                edit(s.input:sub(1, -2))
+            elseif a == keys.enter or a == keys.numPadEnter then
+                if not b then activate(s.focus or defaultAction()) end
+            elseif a == keys.escape then
+                back()
+            elseif a == keys.f8 and s.unlocked and s.page == "home" then
+                page("maintenance")
+            elseif a == keys.tab or a == keys.left or a == keys.right or a == keys.up or a == keys.down then
+                navigate(a)
+            elseif (s.page == "list" or s.page == "log") and (a == keys.pageUp or a == keys.pageDown) then
+                s.focus = nil
+                activate(a == keys.pageUp and "prev" or "next")
+            end
+        end
+    end
+
+    local function handle(event, a, b, c)
+        if event == "terminate" or (event == "key" and a == keys.f12) then
+            lock()
+        elseif (s.unlocked or s.first or s.input ~= "") and now()-s.last >= config.idleSeconds*1000 then
+            lock()
+            notice("Automatisch gesperrt")
+        elseif event == "timer" and a == timer then
+            s.tick = s.tick + 1
+            local expired = s.message and now() >= s.untilTime
+            if expired then s.message = nil end
+            if s.tick % 8 == 0 and s.physical then checkCard() end
+            local static = s.page == "list" or s.page == "log" or s.page == "confirm" or s.page == "maintenance"
+            if static and s.tick - s.entered > 4 and not expired and
+                (not s.flash or s.tick > s.flashUntil) then return false end
+        elseif event == "bank_auth" and checking then
+            stepAuth()
+            if s.progress and math.floor(s.progress * 100 + 0.5) % 5 ~= 0 then return false end
+        elseif event == "term_resize" then
+            if s.page == "list" or s.page == "log" then paginate() end
+        elseif event == "bank_error" and s.unlocked then
+            fail("Bankdaten oder Speicherplatz pr\252fen")
+        elseif event == "bank_changed" and s.unlocked then
+            if s.page == "home" or s.page == "list" then
+                refresh()
+            elseif s.page == "detail" then
+                detail(s.input)
+            elseif s.page == "cre" and bankAPI.isAccount(s.id) then
+                detail()
+                notice("Konto existiert bereits")
+            end
+        elseif s.unlocked and (event == "disk" or event == "disk_eject"
+                or event == "peripheral" or event == "peripheral_detach") and a == drive then
+            updateDrive()
+            if s.physical and (event == "disk_eject" or event == "peripheral_detach" or s.disk ~= s.id) then
+                home()
+                if event == "disk" then fail("Karte gewechselt. Vorgang abgebrochen.") end
+            elseif event == "disk" and (s.page == "home" or s.page == "wait") then
+                scan(s.page == "wait" and s.create)
+            elseif event == "disk" and s.page == "detail" and not s.physical
+                and s.disk == s.id and s.name then
+                if syncLabel(s.id, s.name) then notice("Diskettenname aktualisiert")
+                else fail("Diskette pr\252fen") end
+            end
+        elseif not checking and (event == "mouse_click" or event == "mouse_scroll"
+                or event == "char" or event == "paste" or event == "key") then
+            if #buttons == 0 then return false end
+            input(event, a, b, c)
+        else
+            return false
+        end
+        return true
+    end
+
+    lock()
+    buttons = draw(s)
+    return function(event, a, b, c)
+        local ok, redraw = pcall(handle, event, a, b, c)
+        -- Reschedule even if a disk operation fails or the session times out.
+        if event == "timer" and a == timer then timer = os.startTimer(0.13) end
+        if not ok then
+            lock()
+            fail("Bankdaten und Laufwerk pr\252fen")
+        elseif not redraw then
+            return
+        end
+        if s.stop then return "stop" end
+        s.online = config.online
+        buttons = draw(s)
+    end
+end
+]====],
+    ["bankAPI.lua"] = [====[
+-- CC:Tweaked | Casino Bank
+-- Keep the two-line account format and the original ATM entry points.
+local lifecyclePath = "/bank_account_lifecycle"
+local pending = "/bank_pending"
+local maxCents = 99999999999999
+
+local function cardID(value)
+    if type(value) ~= "number" and type(value) ~= "string" then return end
+    local n = tonumber(value)
+    if n and n >= 0 and n <= 2147483647 and n % 1 == 0 then
+        local key = n == 0 and "0" or string.format("%.0f", n)
+        if type(value) == "number" or value == key then return key end
+    end
+end
+
+-- Compare and add integer cents. Never round a fractional cent into a booking.
+local function cents(value)
+    if type(value) ~= "number" and type(value) ~= "string" then return end
+    local n = tonumber(value)
+    if not n or n ~= n or n < 0 or n > maxCents / 100 then return end
+    local rounded = math.floor(n * 100 + 0.5)
+    if math.abs(n - rounded / 100) > 0.00000001 then return end
+    return rounded
+end
+
+local function readText(path)
+    local f = assert(fs.open(path, "r"))
+    local text = f.readAll()
+    f.close()
+    return text
+end
+
+local function writeText(path, text)
+    local f = assert(fs.open(path, "w"))
+    local ok, err = pcall(f.write, text)
+    f.close()
+    if not ok then error(err, 0) end
+end
+
+-- Stage all files (including both sides of a transfer) before publishing the
+-- commit marker. Recovery can replay a partially applied commit without adding
+-- the amount twice. No staged files are considered cards.
+local function recover()
+    if not fs.exists(pending) then return end
+    local entries = assert(textutils.unserialize(readText(pending)), "Invalid bank journal")
+    for _, entry in ipairs(entries) do
+        local path = entry.path
+        assert(path == lifecyclePath or path:match("^/saves/%d+$"), "Invalid journal path")
+        if entry.remove then
+            if fs.exists(path) then fs.delete(path) end
+        elseif fs.exists(path..".new") then
+            if fs.exists(path) then
+                if path == lifecyclePath then
+                    if fs.exists(path..".bak") then fs.delete(path..".bak") end
+                    fs.move(path, path..".bak")
+                else
+                    fs.delete(path)
+                end
+            end
+            fs.move(path..".new", path)
+        else
+            assert(fs.exists(path), "Missing staged account")
+        end
+    end
+    fs.delete(pending)
+end
+
+local function commit(changes)
+    local entries = {}
+    for i, change in ipairs(changes) do
+        if change.data then writeText(change.path..".new", change.data) end
+        entries[i] = {path = change.path, remove = not change.data}
+    end
+    writeText(pending..".new", textutils.serialize(entries))
+    fs.move(pending..".new", pending)
+    recover()
+end
+
+function init()
+    if not fs.exists("/saves") then fs.makeDir("/saves") end
+    if not fs.exists("/atms") then fs.makeDir("/atms") end
+    recover()
+    if not fs.exists(lifecyclePath) and fs.exists(lifecyclePath..".bak") then
+        fs.move(lifecyclePath..".bak", lifecyclePath)
+    end
+end
+
+function getLifecycle()
+    recover()
+    if not fs.exists(lifecyclePath) then return {} end
+    local state = textutils.unserialize(readText(lifecyclePath))
+    assert(type(state) == "table", "Invalid bank lifecycle")
+    return state
+end
+
+local function validName(name)
+    return type(name) == "string" and #name <= 32 and not name:find("%c") and name:find("%S")
+end
+
+-- Old leaderboard versions interpret a first lifecycle event as a deletion.
+-- Send pure names separately so an update never resets a current player's stats.
+local function publish(id, state, names)
+    local event = {account = tonumber(id), revision = state.revision,
+        deletedAt = state.deletedAt, active = state.active, name = state.name}
+    if state.deletedAt == 0 then
+        names[#names + 1] = event
+    else
+        rednet.broadcast(event, "casino_bank_accounts_v1")
+    end
+end
+
+function broadcastAccounts(states)
+    local names = {}
+    for id, state in pairs(states) do
+        publish(id, state, names)
+        if #names == 32 then
+            rednet.broadcast(names, "casino_bank_names_v1")
+            names = {}
+        end
+    end
+    if #names > 0 then rednet.broadcast(names, "casino_bank_names_v1") end
+end
+
+local function saveLifecycle(changes, id, active, name)
+    local state = getLifecycle()
+    local old = state[id]
+    if active and not old and not name then
+        commit(changes)
+        return
+    end
+    local revision = math.max(os.epoch("utc"), (old and old.revision or 0) + 1)
+    local event = {revision = revision, deletedAt = active and (old and old.deletedAt or 0) or revision,
+        active = active, name = name}
+    state[id] = event
+    changes[#changes + 1] = {path = lifecyclePath, data = textutils.serialize(state)}
+    commit(changes)
+    -- startup.lua also retries for offline leaderboards.
+    pcall(broadcastAccounts, {[id] = event})
+end
+
+local function account(acc)
+    local id = cardID(acc)
+    if not id then return nil, "Invalid card ID" end
+    recover()
+    local path = "/saves/"..id
+    if not fs.exists(path) or fs.isDir(path) then return nil, "Account not found" end
+    local f = fs.open(path, "r")
+    if not f then return nil, "Invalid account data" end
+    local amount, pin = f.readLine(), f.readLine()
+    f.close()
+    local value = cents(amount)
+    if not value or not pin or pin == "" then return nil, "Invalid account data" end
+    return {id = id, value = value, pin = pin}
+end
+
+local function saved(a)
+    return {path = "/saves/"..a.id, data = string.format("%.2f\n%s\n", a.value / 100, a.pin)}
+end
+
+local function validPin(pin)
+    return type(pin) == "string" and pin:match("^%d%d%d%d%d$")
+end
+
+function create(acc, atm, pin, name)
+    local id = cardID(acc)
+    if not id then return false, "Invalid card ID" end
+    if not validPin(pin) then return false, "Invalid PIN" end
+    recover()
+    if fs.exists("/saves/"..id) then return false, "Already an account" end
+    if name and not validName(name) then return false, "Invalid name" end
+    saveLifecycle({saved({id = id, value = 0, pin = pin})}, id, true, name)
+    return true, acc
+end
+
+function isAccount(acc)
+    local a, err = account(acc)
+    if not a then return false, err end
+    return true, "Account exists"
+end
+
+function balance(acc, atm, pin)
+    local a, err = account(acc)
+    if not a then return false, err end
+    if a.pin ~= pin then return false, "Incorrect pin" end
+    return true, tostring(a.value / 100)
+end
+
+local function book(a, action, amount, target)
+    local delta = cents(amount)
+    if not delta or delta == 0 then return false, "Invalid amount" end
+    if action == "dep" then
+        a.value = a.value + delta
+    elseif action == "wit" or action == "tra" then
+        if delta > a.value then return false, "Balance to low" end
+        a.value = a.value - delta
+    else
+        return false, "Invalid action"
+    end
+    if a.value > maxCents then return false, "Balance limit" end
+    local changes = {saved(a)}
+    if action == "tra" then
+        local other, err = account(target)
+        if not other then return false, err end
+        if other.id == a.id then return false, "Same account" end
+        other.value = other.value + delta
+        if other.value > maxCents then return false, "Balance limit" end
+        changes[2] = saved(other)
+    end
+    commit(changes)
+    return true, a.value / 100
+end
+
+-- ATM requests always require the actual PIN, including when an admin is logged in.
+local function authenticated(acc, pin, action, amount, target)
+    local a, err = account(acc)
+    if not a then return false, err end
+    if a.pin ~= pin then return false, "Incorrect pin" end
+    return book(a, action, amount, target)
+end
+
+function deposit(acc, amount, atm, pin)
+    return authenticated(acc, pin, "dep", amount)
+end
+
+function withdraw(acc, amount, atm, pin)
+    return authenticated(acc, pin, "wit", amount)
+end
+
+function transfer(acc, target, amount, atm, pin)
+    return authenticated(acc, pin, "tra", amount, target)
+end
+
+-- Local console only. Never return credentials or dispatch these over Rednet.
+function adminBalance(acc)
+    local a, err = account(acc)
+    if not a then return nil, err end
+    return a.value / 100
+end
+
+function adminName(acc)
+    local id = cardID(acc)
+    if not id then return nil end
+    local state = getLifecycle()[id]
+    -- A reissued card must never import the previous holder's disk label.
+    return state and state.active and state.name or nil, state == nil
+end
+
+function adminRename(acc, name)
+    if not validName(name) then return false, "Invalid name" end
+    local a, err = account(acc)
+    if not a then return false, err end
+    saveLifecycle({}, a.id, true, name)
+    return true
+end
+
+function listAccounts()
+    local states = getLifecycle()
+    local cards, total, skipped = {}, 0, 0
+    for _, name in ipairs(fs.list("/saves")) do
+        if cardID(name) and not fs.isDir("/saves/"..name) then
+            local a = account(name)
+            if a then
+                local state = states[name]
+                cards[#cards + 1] = {id = tonumber(name), balance = a.value / 100,
+                    name = state and state.active and state.name or nil}
+                total = total + a.value
+            else
+                skipped = skipped + 1
+            end
+        end
+    end
+    table.sort(cards, function(a, b) return a.id < b.id end)
+    return cards, total / 100, skipped
+end
+
+function adminBook(acc, expected, action, amount, target)
+    local a, err = account(acc)
+    if not a then return false, err end
+    if a.value ~= cents(expected) then return false, "Balance changed" end
+    return book(a, action, amount, target)
+end
+
+function adminSetPin(acc, pin)
+    if not validPin(pin) then return false, "Invalid PIN" end
+    local a, err = account(acc)
+    if not a then return false, err end
+    a.pin = pin
+    commit({saved(a)})
+    return true, tonumber(a.id)
+end
+
+function removeAccount(acc, expected)
+    local a, err = account(acc)
+    if not a then return false, err end
+    if expected ~= nil and a.value ~= cents(expected) then return false, "Balance changed" end
+    saveLifecycle({{path = "/saves/"..a.id}}, a.id, false)
+    return true, tonumber(a.id)
+end
+]====],
+    ["bankUI.lua"] = [====[
+-- Casino Bank | terminal layout. One character per cell, CC's Latin-1 glyphs.
+-- Draw into rows and only blit changed rows, including during animations.
+local ink, base, surface, raised = "f", "7", "b", "9"
+local white, dim, mint, aqua, violet = "0", "8", "5", "3", "2"
+local rose, amber, teal, deep, plum, wine = "6", "4", "d", "c", "a", "e"
+local palette = {
+    0xf1f6ff, 0xf5a762, 0xc3acf9, 0x85e2ff,
+    0xffcb70, 0x65efc3, 0xff9198, 0x101725,
+    0xa2b4cf, 0x293953, 0x433567, 0x1b2840,
+    0x21564f, 0x40ceb6, 0x582e42, 0x08121e,
+}
+if term.isColor() then
+    for i, rgb in ipairs(palette) do term.setPaletteColor(2^(i - 1), rgb) end
+end
+
+local W, H, L, R, width, half
+local rows, previous, buttons, focus, flash, cursor = {}, {}
+local function put(x, y, text, fg, bg)
+    if y < 1 or y > H or x > W or x < 1 then return end
+    local row = rows[y]
+    local str = tostring(text):sub(1, W - x + 1)
+    local after = x + #str
+    row[1] = row[1]:sub(1, x - 1)..str..row[1]:sub(after)
+    row[2] = row[2]:sub(1, x - 1)..(fg or white):rep(#str)..row[2]:sub(after)
+    if bg then row[3] = row[3]:sub(1, x - 1)..bg:rep(#str)..row[3]:sub(after) end
+end
+
+local function fill(x, y, w, h, bg)
+    for i = 0, h - 1 do put(x, y + i, (" "):rep(w), white, bg) end
+end
+
+local function center(x, y, w, text, fg)
+    text = text:sub(1, w)
+    put(x + math.floor((w - #text) / 2), y, text, fg)
+end
+
+local function right(x, y, text, fg)
+    put(x - #text + 1, y, text, fg)
+end
+
+local function money(v)
+    local integer, decimals = string.format("%.2f", math.abs(v)):match("^(%d+)%.(%d+)$")
+    integer = integer:reverse():gsub("(%d%d%d)", "%1."):reverse():gsub("^%.", "")
+    return (v < 0 and "-" or "")..integer..","..decimals.." $"
+end
+
+local function region(action, x, y, w, h)
+    buttons[#buttons+1] = {id=action, x=x, y=y, w=w, h=h}
+    return focus == action
+end
+
+local function button(id, x, y, w, h, label, bg, fg)
+    local active = region(id, x, y, w, h)
+    local pressed = id == flash
+    fill(x, y, w, h, pressed and mint or active and white or bg or surface)
+    center(x, y + math.floor(h / 2), w, label, (active or pressed) and ink or fg or white)
+    if active and #label + 2 <= w then put(x, y + math.floor(h / 2), ">", ink) end
+end
+
+local function pair(y, h, a, b)
+    button(a[1], L, y, half, h, a[2], a[3], a[4])
+    button(b[1], L + half + 1, y, width-half-1, h, b[2], b[3], b[4])
+end
+
+local function field(x, y, w, text, placeholder, mask)
+    fill(x, y, w, 1, raised)
+    put(x, y, "\149", mint)
+    local t = mask and ("*"):rep(#text) or text
+    if #t > w - 4 then t = t:sub(-(w - 4)) end
+    put(x+2, y, t == "" and placeholder:sub(1, w-3) or t, t == "" and dim or white)
+    cursor = {x + 2 + #t, y}
+end
+
+-- A sweeping light travels across a folded ribbon on the right of each card.
+local function ribbon(tick, y, h, size)
+    local shine = math.floor(tick / 2) % (size + h + 18)
+    for dy = 0, h - 1 do
+        for dx = 0, size - 1 do
+            local d = dx - math.abs(dy - math.floor(h/2)) * 2
+            local color = d >= 10 and deep or d >= 6 and teal or d >= 4 and deep or d >= 0 and teal
+            if color then
+                if dx + dy == shine then color = color == deep and teal or mint end
+                put(R - size + 1 + dx, y + dy, " ", white, color)
+            end
+        end
+    end
+end
+
+local function fit(text, room)
+    if room <= 3 then return text:sub(1, math.max(0, room)) end
+    if #text <= room then return text end
+    return text:sub(1, room-3).."..."
+end
+
+local function card(s, label, value, caption, name)
+    fill(L, 3, width, 5, mint)
+    ribbon(s.tick, 3, 5, 16)
+    put(L+2, 4, label, ink)
+    put(L+2, 6, value, ink)
+    if name then put(L+2, 5, name, ink, mint) end
+    if caption then
+        local n = #caption
+        local y = name and 4 or 5
+        fill(R-n-2, y, n+2, 1, ink)
+        put(R-n-1, y, caption, mint)
+    end
+end
+
+local function header(s, title, back)
+    fill(1, 1, W, 1, surface)
+    if back then
+        button("back", L, 1, 10, 1, "< "..back, raised, aqua)
+        put(L+12, 1, title, white)
+    else
+        put(L, 1, " // ", ink, mint)
+        put(L+5, 1, "CASINO BANK", white)
+    end
+    if s.unlocked then
+        button("lock", R-8, 1, 9, 1, "Sperren", raised, white)
+        if not back then
+            local status = s.online and "ONLINE" or "LOKAL"
+            local id = "#"..os.getComputerID()
+            if #id + #status + 29 <= width then status = id.."  "..status end
+            right(R-11, 1, status, s.online and mint or amber)
+        end
+    else
+        right(R, 1, "ADMIN", dim)
+    end
+end
+
+local function footer(s, hint)
+    local msg = s.message or hint or ""
+    local fg = s.message and (s.problem and rose or mint) or dim
+    if s.message then fill(L, H, width, 1, s.problem and wine or deep) end
+    center(L, H, width, msg, fg)
+end
+
+local function login(s)
+    header(s)
+    card(s, "CASINO BANK   /   ADMIN", s.setup and "Zugang einrichten" or "Konsole gesperrt")
+    local prompt = s.setup and (s.first and "Passwort wiederholen" or "Neues Passwort  /  mind. 8 Zeichen")
+        or "Admin-Passwort"
+    put(L+2, 9, prompt, dim)
+    field(L+2, 10, width-4, s.input, "Passwort eingeben", true)
+    if s.progress then
+        local length = math.floor((width-4)*s.progress)
+        fill(L+2, 13, width-4, 3, surface)
+        fill(L+2, 13, length, 3, deep)
+        center(L+2, 14, width-4, "Pr\252fung  "..math.floor(s.progress*100).."%", mint)
+        cursor = nil
+    else
+        local label = s.setup and (s.first and "Zugang anlegen" or "Weiter") or "Entsperren"
+        button("submit", L+2, 13, width-4, 3, label.."  >", mint, ink)
+    end
+    footer(s, s.setup and "Nur f\252r den Bankcomputer" or "Mit Enter best\228tigen")
+end
+
+local function home(s)
+    header(s)
+    card(s, "GESAMTGUTHABEN", money(s.total), #s.cards.." aktiv")
+    pair(9, 3, {"scan","Karte lesen  >",deep,mint},{"create","+  Konto anlegen",plum,violet})
+    pair(13, 3, {"list","Aktive ID-Karten",raised,white},{"log","Protokoll",surface,aqua})
+    local renameX = s.disk and R-20 or R-10
+    button("rename", renameX, 17, 10, 1, "Rename", plum, violet)
+    if s.disk then
+        local name = s.diskName or "Ohne Namen"
+        put(L, 17, fit("#"..s.disk.."  "..name, renameX-L-1), mint)
+        button("eject", R-9, 17, 10, 1, "Auswerfen", surface, amber)
+    else
+        put(L+1, 17, s.drive and "Karte einlegen zum \214ffnen" or "Kein Laufwerk verbunden", s.drive and aqua or amber)
+    end
+    footer(s, s.skipped > 0 and (s.skipped.." Kontodateien nicht lesbar") or "Pfeiltasten + Enter    /    F12 sperrt")
+end
+
+local function waiting(s)
+    header(s, s.create and "Konto anlegen" or "Karte lesen", "Start")
+    fill(L, 4, width, 10, surface)
+    local x = math.floor((W-14)/2)
+    local offset = math.floor(1.5 + 1.5 * math.sin(s.tick * 0.4))
+    fill(x, 5+offset, 15, 4, mint)
+    fill(x, 6+offset, 15, 1, deep)
+    put(x+1, 7+offset, "ID", ink)
+    fill(x-2, 10, 19, 1, ink)
+    center(L, 12, width, s.drive and "Bitte Karte einlegen" or "Laufwerk fehlt", white)
+    button("backWait", L, 16, width, 1, "Abbrechen")
+    footer(s, "Laufwerk  /  "..s.driveName)
+end
+
+local function pager(s)
+    local y = H-2
+    if s.pageNo > 1 then button("prev", L, y, 10, 1, "< Zur\252ck", raised, aqua) end
+    if s.pageNo < s.pages then button("next", R-9, y, 10, 1, "Weiter >", raised, aqua) end
+    center(L+10, y, width-20, s.pageNo.." / "..s.pages, dim)
+end
+
+local function list(s)
+    header(s, s.renameList and "Rename" or "Aktive ID-Karten", "Start")
+    field(L, 3, width-18, s.input, "ID oder Name suchen", false)
+    button("sort", R-16, 3, 17, 1, s.byMoney and "Guthaben  v" or "Karten-ID  ^", plum, violet)
+    local nameX = L + 9
+    for n = 1, s.perPage do
+        local item = s.filtered[(s.pageNo-1)*s.perPage+n]
+        if item then nameX = math.max(nameX, L+4+#tostring(item.id)) end
+    end
+    put(L+1, 5, "ID", dim)
+    put(nameX, 5, "NAME", dim)
+    right(R-3, 5, "GUTHABEN", dim)
+    for n = 1, s.perPage do
+        local item = s.filtered[(s.pageNo-1)*s.perPage+n]
+        if not item then break end
+        local y = 5+n
+        local active = region("id"..item.id, L, y, width, 1)
+        fill(L, y, width, 1, active and mint or n%2==1 and surface or base)
+        put(L+1, y, "#"..item.id, active and ink or white)
+        local amount = money(item.balance)
+        put(nameX, y, fit(item.name or "Ohne Namen", R-3-#amount-nameX), active and ink or item.name and white or dim)
+        right(R-3, y, amount, active and ink or mint)
+        put(R-1, y, ">", active and ink or dim)
+    end
+    if #s.filtered == 0 then
+        center(L, 9, width, s.input == "" and "Keine aktiven Karten" or "Keine passende ID", dim)
+    end
+    pager(s)
+    footer(s, s.renameList and "Karte zum Umbenennen ausw\228hlen" or
+        s.skipped > 0 and s.skipped.." Kontodateien nicht lesbar" or "Karte ausw\228hlen zum Bearbeiten")
+end
+
+local function detail(s)
+    header(s, "Konto", s.physical and "Start" or "Liste")
+    card(s, "KARTE  #"..s.id, money(s.balance), s.physical and "Laufwerk" or "Liste", s.name or "Ohne Namen")
+    if s.physical then
+        button("eject", R-10, 7, 11, 1, "Auswerfen", deep, white)
+    end
+    put(L, 9, "Betrag", white)
+    field(L+8, 9, width-14, s.input, "0,00 $", false)
+    button("clear", R-4, 9, 5, 1, "C", surface, rose)
+    local quick = {"+10", "+50", "+100", "+500", "Max."}
+    for i, label in ipairs(quick) do
+        local x = math.floor((i-1)*(width+1)/5)
+        local last = math.floor(i*(width+1)/5)
+        button("add"..i, L+x, 11, last-x-1, 1, label, surface, aqua)
+    end
+    pair(13, 3, {"dep","+ Einzahlen",mint,ink},{"wit","- Abbuchen",wine,rose})
+    local compact = width < 43
+    local actions = {{"tra",compact and "Transfer" or "\220berweisen",aqua},
+        {"pin",compact and "Neue PIN" or "PIN \228ndern",violet}}
+    actions[#actions+1] = {"rename","Rename",white}
+    actions[#actions+1] = {"delete","L\246schen",rose}
+    for i, item in ipairs(actions) do
+        local x = math.floor((i-1)*(width+1)/#actions)
+        local last = math.floor(i*(width+1)/#actions)
+        button(item[1], L+x, 17, last-x-1, 1, item[2], surface, item[3])
+    end
+    footer(s, "Betrag eingeben und Aktion w\228hlen")
+end
+
+local verbs = {dep="Einzahlen", wit="Abbuchen", tra="\220berweisen", cre="Anlegen",
+    pin="PIN \228ndern", delete="L\246schen", bal="Abfrage", rename="Rename"}
+local function form(s)
+    local mode = s.page
+    local isPin = mode == "pin" or mode == "cre"
+    header(s, verbs[mode], "Zur\252ck")
+    local value = mode == "cre" and "Neues Konto" or s.balance and money(s.balance) or "Ohne Konto"
+    card(s, "KARTE  #"..s.id, value, nil, s.name or "Ohne Namen")
+    local labels = {
+        pin = "Neue PIN  /  5 Ziffern",
+        cre = "PIN vergeben  /  5 Ziffern",
+        tra = "Ziel-ID f\252r "..money(s.amount or 0),
+        delete = "Zum L\246schen DELETE eingeben",
+        rename = "Neuer Kartenname  /  max. 32 Zeichen",
+    }
+    put(L+1, 9, s.first and "PIN wiederholen" or labels[mode], mode == "delete" and rose or dim)
+    field(L+1, 10, width-2, s.input, isPin and "_ _ _ _ _" or "", isPin)
+    local label = (isPin and not s.first or mode == "tra") and "Weiter" or verbs[mode]
+    if mode == "rename" then label = "Speichern" end
+    pair(13, 3, {"cancel","Abbrechen"}, {"submit",label,mode=="delete" and rose or mint,ink})
+    footer(s, mode == "delete" and "Konto und Guthaben gehen verloren!" or
+        mode == "cre" and "Startguthaben  0,00 $" or
+        mode == "rename" and s.balance and "Anzeigename auf dem Leaderboard" or "Mit Enter best\228tigen")
+end
+
+local function confirm(s)
+    header(s, "Buchung pr\252fen", "Zur\252ck")
+    local positive = s.action == "dep"
+    local title = verbs[s.action].."  /  #"..s.id
+    if s.target then title = "Transfer  #"..s.id.." > #"..s.target end
+    fill(L, 3, width, 9, surface)
+    put(L+2, 4, title, white)
+    local name = s.name or "Ohne Namen"
+    if s.target then
+        local room = math.floor((width-7)/2)
+        name = fit(name, room).." > "..fit(s.targetName or "Ohne Namen", room)
+    end
+    put(L+2, 5, name, aqua)
+    put(L+2, 6, "Bisher", dim)
+    right(R-2, 6, money(s.expected), white)
+    put(L+2, 7, "Betrag", dim)
+    right(R-2, 7, (positive and "+ " or "- ")..money(s.amount), positive and mint or rose)
+    fill(L, 9, width, 3, deep)
+    put(L+2, 10, "Danach", mint)
+    right(R-2, 10, money(s.expected + (positive and s.amount or -s.amount)), mint)
+    pair(13, 3, {"cancel","Abbrechen"}, {"submit","Jetzt buchen",positive and mint or rose,ink})
+    footer(s, "Bitte ID und Betrag pr\252fen")
+end
+
+local function logView(s)
+    header(s, "Protokoll", "Start")
+    put(L, 3, "ZEIT   AKTION       ID", dim)
+    right(R, 3, "BETRAG", dim)
+    for n = 1, s.perPage do
+        local e = s.log[(s.pageNo-1)*s.perPage+n]
+        if not e then break end
+        local y = 4+n
+        fill(L, y, width, 1, n%2==1 and surface or base)
+        local fg = not e.result and rose or e.admin and mint or white
+        put(L, y, e.time, dim)
+        put(L+6, y, e.admin and "*" or " ", fg)
+        put(L+7, y, (verbs[e.type] or "-"):sub(1,10), fg)
+        put(L+18, y, "#"..e.id, fg)
+        local suffix = e.result and e.amount and money(e.amount) or e.result and "OK" or "Fehler"
+        if #suffix > width - 20 - #e.id then suffix = "..."..suffix:sub(-(width-23-#e.id)) end
+        right(R, y, suffix, fg)
+    end
+    if #s.log == 0 then center(L, 9, width, "Keine Eintr\228ge", dim) end
+    pager(s)
+    footer(s, "* Admin    /    Neueste zuerst")
+end
+
+local function maintenance(s)
+    header(s, "Wartung", "Start")
+    center(L, 3, width, "Bank-ID  #"..os.getComputerID(), aqua)
+    fill(L, 4, width, 7, surface)
+    center(L, 5, width, "Bankdienst beenden?", amber)
+    center(L, 7, width, "Die Automaten gehen offline.", white)
+    center(L, 9, width, "CraftOS gibt den Computer frei.", white)
+    pair(13, 3, {"cancel","Abbrechen"}, {"stop","Zu CraftOS",wine,rose})
+    footer(s, "Mit reboot die Bank neu starten")
+end
+
+local screens = {login=login, home=home, wait=waiting, list=list, detail=detail,
+    confirm=confirm, log=logView, cre=form, pin=form, tra=form, delete=form, rename=form,
+    maintenance=maintenance}
+
+return function(s)
+    W, H = term.getSize()
+    width = math.min(W-2, 61)
+    half = math.floor((width-1)/2)
+    L = math.floor((W-width)/2)+1
+    R = L+width-1
+    focus, buttons, rows, cursor = s.focus, {}, {}, nil
+    flash = s.flashUntil and s.tick < s.flashUntil and s.flash
+    for y = 1, H do rows[y] = {(" "):rep(W), white:rep(W), base:rep(W)} end
+    if W < 42 or H < 18 then
+        center(1, 1, W, "Mindestens 42 x 18 Zeichen", rose)
+    else
+        screens[s.page](s)
+        -- Short page transition which never blocks input.
+        local age = s.tick - s.entered
+        if age < 4 then fill(L, 2, math.floor(width*(age+1)/4), 1, age < 2 and teal or deep) end
+    end
+    term.setCursorBlink(false)
+    for y, row in ipairs(rows) do
+        local old = previous[y]
+        if not old or old[1] ~= row[1] or old[2] ~= row[2] or old[3] ~= row[3] then
+            term.setCursorPos(1, y)
+            term.blit(row[1],row[2],row[3])
+        end
+    end
+    previous = rows
+    if cursor then
+        term.setTextColor(colors.white)
+        term.setCursorPos(cursor[1], cursor[2])
+        term.setCursorBlink(true)
+    end
+    return buttons
+end
+]====],
+    ["sha256.lua"] = [====[
+-- CCryptoLib / sha256.lua, 14489aa1ec408f8a07e1292be5ef91dfe8567c74
+-- https://github.com/migeyel/ccryptolib
+-- Standalone edition for Lua 5.2. Replaced dependency-specific packing and
+-- argument checks, omitted the optional hardware accelerator.
+--[[
+MIT License
+
+Copyright (c) 2023 Miguel Oliveira
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+]]
+local rol = bit32.lrotate
+local shr = bit32.rshift
+local bxor = bit32.bxor
+local bnot = bit32.bnot
+local band = bit32.band
+local unpack = unpack or table.unpack
+local function p1x8(_, n)
+    -- Only used for bit lengths of short authentication inputs.
+    assert(n < 2 ^ 32)
+    return string.char(0, 0, 0, 0, shr(n, 24), band(shr(n, 16), 255), band(shr(n, 8), 255), band(n, 255))
+end
+
+local function pack32(_, ...)
+    local t = {}
+    for i, n in ipairs({...}) do
+        t[i] = string.char(shr(n, 24), band(shr(n, 16), 255), band(shr(n, 8), 255), band(n, 255))
+    end
+    return table.concat(t)
+end
+
+local function unpack32(count)
+    return function(_, data, pos)
+        local t = {}
+        for i = 1, count do
+            local a, b, c, d = data:byte(pos, pos + 3)
+            t[i] = ((a * 256 + b) * 256 + c) * 256 + d
+            pos = pos + 4
+        end
+        return unpack(t)
+    end
+end
+
+local p16x4, p8x4 = pack32, pack32
+local u16x4, u8x4 = unpack32(16), unpack32(8)
+local fmt1x8, fmt16x4, fmt8x4
+
+local function primes(n, exp)
+    local out = {}
+    local p = 2
+    for i = 1, n do
+        out[i] = math.floor(p ^ exp % 1 * 2 ^ 32)
+        repeat p = p + 1 until math.fmod(2 ^ p, p) == 2
+    end
+    return out
+end
+
+local K = primes(64, 1 / 3)
+
+local h0 = primes(8, 1 / 2)
+
+local function compress(h, w)
+    local h0, h1, h2, h3, h4, h5, h6, h7 = unpack(h)
+    local K = K
+
+    -- Message schedule.
+    for j = 17, 64 do
+        local wf = w[j - 15]
+        local w2 = w[j - 2]
+        local s0 = bxor(rol(wf, 25), rol(wf, 14), shr(wf, 3))
+        local s1 = bxor(rol(w2, 15), rol(w2, 13), shr(w2, 10))
+        w[j] = w[j - 16] + s0 + w[j - 7] + s1
+    end
+
+    -- Block.
+    local a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+    for j = 1, 64 do
+        local s1 = bxor(rol(e, 26), rol(e, 21), rol(e, 7))
+        local ch = bxor(band(e, f), band(bnot(e), g))
+        local temp1 = h + s1 + ch + K[j] + w[j]
+        local s0 = bxor(rol(a, 30), rol(a, 19), rol(a, 10))
+        local maj = bxor(band(a, b), band(a, c), band(b, c))
+        local temp2 = s0 + maj
+
+        h = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+    end
+
+    return {
+        (h0 + a) % 2 ^ 32,
+        (h1 + b) % 2 ^ 32,
+        (h2 + c) % 2 ^ 32,
+        (h3 + d) % 2 ^ 32,
+        (h4 + e) % 2 ^ 32,
+        (h5 + f) % 2 ^ 32,
+        (h6 + g) % 2 ^ 32,
+        (h7 + h) % 2 ^ 32,
+    }
+end
+
+--- Hashes data using SHA256.
+--- @param data string Input bytes.
+--- @return string hash The 32-byte hash value.
+local function digest(data)
+
+    -- Pad input.
+    local bitlen = #data * 8
+    local padlen = -(#data + 9) % 64
+    data = data .. "\x80" .. ("\0"):rep(padlen) .. p1x8(fmt1x8, bitlen)
+
+    -- Digest.
+    local h = h0
+    for i = 1, #data, 64 do
+        h = compress(h, {u16x4(fmt16x4, data, i)})
+    end
+
+    return p8x4(fmt8x4, unpack(h))
+end
+
+-- Reports once every ~10ms on a standard CCEmuX emulator.
+local PBKDF2_CB_ITERATIONS = 50
+
+--- Hashes a password using PBKDF2-HMAC-SHA256.
+--- @param password string The password to hash.
+--- @param salt string The password's salt.
+--- @param iter number The number of iterations to perform.
+--- @param progress fun(iter: number)? An optional function to periodically call with the current iteration number as argument.
+--- @return string dk The 32-byte derived key.
+local function pbkdf2(password, salt, iter, progress)
+    assert(iter % 1 == 0, "iteration number must be an integer", 2)
+    assert(iter > 0, "iteration number must be positive", 2)
+
+    -- Pad password.
+    if #password > 64 then password = digest(password) end
+    password = {u16x4(fmt16x4, password .. ("\0"):rep(64), 1)}
+
+    -- Compute password blocks.
+    local ikp = {}
+    local okp = {}
+    for i = 1, 16 do
+        ikp[i] = bxor(password[i], 0x36363636)
+        okp[i] = bxor(password[i], 0x5c5c5c5c)
+    end
+
+    local hikp = compress(h0, ikp)
+    local hokp = compress(h0, okp)
+
+    -- 96-byte padding.
+    local pad96 = {2 ^ 31, 0, 0, 0, 0, 0, 0, 0x300}
+
+    -- First iteration.
+    local pre = p16x4(fmt16x4, unpack(ikp, 1, 16))
+    local hs = {u8x4(fmt8x4, digest(pre .. salt .. "\0\0\0\1"), 1)}
+    for i = 1, 8 do hs[i + 8] = pad96[i] end
+    hs = compress(hokp, hs)
+
+    -- Second iteration onwards.
+    local out = {unpack(hs)}
+    for i = 2, iter do
+        for j = 1, 8 do hs[j + 8] = pad96[j] end
+        hs = compress(hikp, hs)
+        for j = 1, 8 do hs[j + 8] = pad96[j] end
+        hs = compress(hokp, hs)
+        for j = 1, 8 do out[j] = bxor(out[j], hs[j]) end
+        if progress and i % PBKDF2_CB_ITERATIONS == 0 then progress(i) end
+    end
+
+    return p8x4(fmt8x4, unpack(out))
+end
+
+return {
+    digest = digest,
+    pbkdf2 = pbkdf2,
+}
+]====],
+}
+local function install(...)
+-- CC:Tweaked. Run with Pastebin, via bank-downloader.lua, or as a bundled release.
+local source, target = ...
+local files = {
+    {"bankAPI.lua", "function adminRename"},
+    {"bankUI.lua", "ID oder Name suchen"},
+    {"sha256.lua", "pbkdf2 = pbkdf2"},
+    {"control.lua", "local function beginRename"},
+    {"startup.lua", "bankAPI.broadcastAccounts"},
+}
+local bankID
+local function chooseLeaderboard()
+    write("Als startup.lua installieren? (j/n) > ")
+    local boot = read():lower()
+    assert(boot=="j" or boot=="y" or boot=="n", "Abgebrochen")
+    write("Computer-ID der Bank [6829] > ")
+    local input = read()
+    if input == "" then input = "6829" end
+    assert(input:match("^%d+$") and tonumber(input)<=2147483647, "Ungueltige Bank-ID")
+    bankID = tostring(tonumber(input))
+    files = {{"leaderboard.lua", "casino_bank_names_v1", boot=="n" and "/leaderboard.lua" or "/startup.lua"}}
+end
+print("CASINO BANK  /  Installation")
+if target == "leaderboard" then
+    chooseLeaderboard()
+elseif type(source) ~= "function" then
+    print("1  Bankcomputer")
+    print("2  Leaderboard")
+    write("Auswahl > ")
+    local choice = read()
+    if choice == "2" then
+        chooseLeaderboard()
+    elseif choice ~= "1" then
+        error("Abgebrochen", 0)
+    end
+    assert(http and http.get, "HTTP ist deaktiviert")
+    source = function(name)
+        write("Pastebin-ID fuer "..name.." > ")
+        local input = read():gsub("^%s+", ""):gsub("%s+$", "")
+        local id = input:match("pastebin%.com/raw/([%w]+)") or input:match("pastebin%.com/([%w]+)") or input:match("^([%w]+)$")
+        assert(id and #id==8, "Ungueltige Pastebin-ID")
+        local response = assert(http.get("https://pastebin.com/raw/"..id))
+        local data = response.readAll()
+        response.close()
+        return data
+    end
+end
+
+-- Validate everything before changing installed files. Only replace programs.
+for _, file in ipairs(files) do
+    local name, marker = file[1], file[2]
+    file.path = file[3] or "/"..name
+    file.data = source(name)
+    assert(file.data and file.data:find(marker, 1, true), "Falsche Datei: "..name)
+    if bankID then
+        local count
+        file.data, count = file.data:gsub("bankServer%s*=%s*%d+", "bankServer = "..bankID, 1)
+        assert(count==1, "Bank-ID konnte nicht gesetzt werden")
+    end
+    assert(load(file.data, "@"..name, "t", {}))
+    assert(not fs.isDir(file.path) and not fs.isReadOnly(file.path), "Nicht beschreibbar: "..file.path)
+end
+
+local backup = "/casino-update-backup-"..tostring(os.epoch("utc"))
+while fs.exists(backup) do backup = backup.."-1" end
+fs.makeDir(backup)
+local function deploy()
+    for i, file in ipairs(files) do
+        file.staged = fs.combine(backup, "new-"..i)
+        local f = assert(fs.open(file.staged, "w"))
+        f.write(file.data)
+        f.close()
+        if fs.exists(file.path) then
+            file.copy = fs.combine(backup, fs.getName(file.path))
+            fs.copy(file.path, file.copy)
+        end
+    end
+    for _, file in ipairs(files) do
+        if file.copy then fs.delete(file.path) end
+        file.changed = true
+        fs.move(file.staged, file.path)
+    end
+end
+local ok, err = pcall(deploy)
+if not ok then
+    for _, file in ipairs(files) do
+        if file.changed then
+            if fs.exists(file.path) then fs.delete(file.path) end
+            if file.copy then fs.copy(file.copy, file.path) end
+        end
+    end
+    printError("Installation fehlgeschlagen: "..tostring(err))
+    printError("Sicherung: "..backup)
+    return
+end
+print("Installation abgeschlossen.")
+print("Sicherung: "..backup)
+print("Daten und Konten bleiben erhalten.")
+print("Diskette entfernen, dann reboot eingeben.")
+end
+install(function(name) return files[name] end, "bank")
