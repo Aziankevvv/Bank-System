@@ -311,7 +311,7 @@ return function(config, send, now, page)
         if not person and not s.visitor then s.diskHint=hint return end
         if not same(person,s.visitor) then
             service.cancel(s)
-            s.visitor, s.eligible, s.retryAt, s.message = person,nil,nil,nil
+            s.visitor, s.eligible, s.retryAt, s.message, s.claimedCard = person,nil,nil,nil,nil
             s.diskHint, s.resume, s.ticket, s.starter, s.hardware = hint,nil,nil,nil,nil
         end
         if not person then return end
@@ -402,11 +402,11 @@ return function(config, send, now, page)
             s.eligible, s.retryAt = nil, now()+6000
             s.diskHint = msg.error or "Update the bank computer"
         elseif p.op=="status" and msg.status=="available" and type(msg.starter)=="number" then
-            s.eligible,s.starter = true,msg.starter
+            s.eligible,s.starter,s.claimedCard = true,msg.starter,nil
             local supply, problem=ready(config,reader,s)
             s.diskHint=supply and "One free floppy disk per player" or problem
         elseif msg.status=="claimed" then
-            s.eligible=false
+            s.eligible,s.claimedCard=false,msg.claimedCard
             s.resume,s.ticket,s.starter=msg.resume,msg.ticket,msg.starter
             s.diskHint=s.resume and "Reinsert your new disk to set the PIN" or "Already claimed. Ask the Casino Owner."
         elseif p.op=="reserve" and msg.status=="reserved" then

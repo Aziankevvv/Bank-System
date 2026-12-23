@@ -242,6 +242,13 @@ while true do
         reset()
     elseif event=="key" and a==keys.f8 and s.page=="playerIdle" then
         notice("Remove the top modem, then press F8")
+    elseif event=="rednet_message" and a==bankServer and c=="casino_bank_accounts_v1"
+        and type(b)=="table" and b.active==false and type(b.account)=="number"
+        and not s.setup and (s.id==b.account or (s.page=="playerIdle" and s.claimedCard==b.account)) then
+        -- A deletion only triggers a fresh bank check. The terminal never
+        -- grants a replacement or credits an account from a broadcast.
+        reset()
+        notice("Your previous card was deleted.")
     elseif s.page=="playerIssued" then
         -- Ignore the outgoing disk's automatic insert and eject events.
         if tick then
@@ -570,6 +577,9 @@ local function form(s)
     }
     put(L+1, 9, s.first and "Confirm PIN" or labels[mode], mode == "delete" and rose or dim)
     field(L+1, 10, width-2, s.input, isPin and "_ _ _ _ _" or "", isPin)
+    if mode=="delete" and s.diskOwner then
+        center(L,11,width,"New "..money(s.starter).." card for "..s.diskOwner,amber)
+    end
     local label = (isPin and not s.first or mode == "tra") and "Next" or verbs[mode]
     if mode == "rename" then label = "Save" end
     pair(13, 3, {"cancel","Cancel"}, {"submit",label,mode=="delete" and rose or mint,ink})
@@ -1072,7 +1082,7 @@ return function(config, send, now, page)
         if not person and not s.visitor then s.diskHint=hint return end
         if not same(person,s.visitor) then
             service.cancel(s)
-            s.visitor, s.eligible, s.retryAt, s.message = person,nil,nil,nil
+            s.visitor, s.eligible, s.retryAt, s.message, s.claimedCard = person,nil,nil,nil,nil
             s.diskHint, s.resume, s.ticket, s.starter, s.hardware = hint,nil,nil,nil,nil
         end
         if not person then return end
@@ -1163,11 +1173,11 @@ return function(config, send, now, page)
             s.eligible, s.retryAt = nil, now()+6000
             s.diskHint = msg.error or "Update the bank computer"
         elseif p.op=="status" and msg.status=="available" and type(msg.starter)=="number" then
-            s.eligible,s.starter = true,msg.starter
+            s.eligible,s.starter,s.claimedCard = true,msg.starter,nil
             local supply, problem=ready(config,reader,s)
             s.diskHint=supply and "One free floppy disk per player" or problem
         elseif msg.status=="claimed" then
-            s.eligible=false
+            s.eligible,s.claimedCard=false,msg.claimedCard
             s.resume,s.ticket,s.starter=msg.resume,msg.ticket,msg.starter
             s.diskHint=s.resume and "Reinsert your new disk to set the PIN" or "Already claimed. Ask the Casino Owner."
         elseif p.op=="reserve" and msg.status=="reserved" then
@@ -1199,11 +1209,11 @@ local function install(...)
 local source, target = ...
 local hashModule = {"sha256.lua", "0x428a2f98, 0x71374491"}
 local files = {
-    {"bankAPI.lua", "local starterBalance"},
-    {"bankUI.lua", "playerSetup"},
+    {"bankAPI.lua", "function adminDiskOwner"},
+    {"bankUI.lua", "s.diskOwner"},
     hashModule,
-    {"control.lua", "local function beginRename"},
-    {"startup.lua", "Enable this terminal at the bank"},
+    {"control.lua", "bankAPI.adminDiskOwner"},
+    {"startup.lua", "local function revokeCardSessions"},
 }
 local bankID
 local function chooseBank(default)
@@ -1227,8 +1237,8 @@ local function choosePlayer()
     chooseBank(previous)
     print("Player terminal ID  #"..os.getComputerID())
     files = {{"bankUI.lua","s.hardware"},
-        {"floppy.lua","function service.eject"},
-        {"player.lua","Player bank stopped for maintenance","/startup.lua"}}
+        {"floppy.lua","msg.claimedCard"},
+        {"player.lua","s.claimedCard","/startup.lua"}}
 end
 local function chooseLeaderboard()
     write("Install as startup.lua? (y/n) > ")

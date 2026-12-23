@@ -239,6 +239,13 @@ while true do
         reset()
     elseif event=="key" and a==keys.f8 and s.page=="playerIdle" then
         notice("Remove the top modem, then press F8")
+    elseif event=="rednet_message" and a==bankServer and c=="casino_bank_accounts_v1"
+        and type(b)=="table" and b.active==false and type(b.account)=="number"
+        and not s.setup and (s.id==b.account or (s.page=="playerIdle" and s.claimedCard==b.account)) then
+        -- A deletion only triggers a fresh bank check. The terminal never
+        -- grants a replacement or credits an account from a broadcast.
+        reset()
+        notice("Your previous card was deleted.")
     elseif s.page=="playerIssued" then
         -- Ignore the outgoing disk's automatic insert and eject events.
         if tick then

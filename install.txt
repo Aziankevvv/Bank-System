@@ -2,11 +2,11 @@
 local source, target = ...
 local hashModule = {"sha256.lua", "0x428a2f98, 0x71374491"}
 local files = {
-    {"bankAPI.lua", "local starterBalance"},
-    {"bankUI.lua", "playerSetup"},
+    {"bankAPI.lua", "function adminDiskOwner"},
+    {"bankUI.lua", "s.diskOwner"},
     hashModule,
-    {"control.lua", "local function beginRename"},
-    {"startup.lua", "Enable this terminal at the bank"},
+    {"control.lua", "bankAPI.adminDiskOwner"},
+    {"startup.lua", "local function revokeCardSessions"},
 }
 local bankID
 local function chooseBank(default)
@@ -30,8 +30,8 @@ local function choosePlayer()
     chooseBank(previous)
     print("Player terminal ID  #"..os.getComputerID())
     files = {{"bankUI.lua","s.hardware"},
-        {"floppy.lua","function service.eject"},
-        {"player.lua","Player bank stopped for maintenance","/startup.lua"}}
+        {"floppy.lua","msg.claimedCard"},
+        {"player.lua","s.claimedCard","/startup.lua"}}
 end
 local function chooseLeaderboard()
     write("Install as startup.lua? (y/n) > ")

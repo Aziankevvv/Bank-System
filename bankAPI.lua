@@ -86,6 +86,14 @@ function init()
     end
 end
 
+local function readClaims()
+    recover()
+    if not fs.exists(claimsPath) then return {} end
+    local claims = textutils.unserialize(readText(claimsPath))
+    assert(type(claims) == "table", "Invalid disk claim data")
+    return claims
+end
+
 local function claimOwner(msg)
     local name, uuid = msg.player, msg.uuid
     if type(name) ~= "string" or #name > 16 or not name:match("^[%w_]+$") then
@@ -96,12 +104,7 @@ local function claimOwner(msg)
         uuid = uuid:lower():gsub("-", "")
         if #uuid ~= 32 or uuid:find("[^%da-f]") then return nil, "Invalid player ID" end
     end
-    recover()
-    local claims = {}
-    if fs.exists(claimsPath) then
-        claims = textutils.unserialize(readText(claimsPath))
-        assert(type(claims) == "table", "Invalid disk claim data")
-    end
+    local claims = readClaims()
     local key = name:lower()
     if uuid then
         for id, entry in pairs(claims) do
@@ -188,7 +191,7 @@ local function validPin(pin)
 end
 
 -- Reserve before moving stock. Once bound, only this disk can finish setup.
--- The account, name and permanent claim share one recoverable commit.
+-- The account, name and claim share one recoverable commit.
 local starterBalance = 10000
 function diskClaim(sender, msg)
     local claims, key, uuid = claimOwner(msg)
@@ -203,7 +206,9 @@ function diskClaim(sender, msg)
             and not fs.exists("/saves/"..old.card) and not getLifecycle()[old.card] then
             return {status="claimed", starter=starterBalance, resume=tonumber(old.card), ticket=old.ticket}
         end
-        return {status=old and "claimed" or "available", starter=starterBalance}
+        local issued=old and old.issued and cardID(old.card)
+        return {status=old and "claimed" or "available", starter=starterBalance,
+            claimedCard=issued and fs.exists("/saves/"..issued) and tonumber(issued) or nil}
     elseif op == "reserve" then
         if old then return {status="claimed"} end
         if msg.version ~= 2 then return {error="Update the player terminal"} end
@@ -367,10 +372,37 @@ function adminSetPin(acc, pin)
     return true, tonumber(a.id)
 end
 
+-- A display name can be changed or shared. Only the issued disk ID links
+-- an account to a player's claim. Leave unfinished reservations untouched.
+local function issuedTo(claims, id)
+    if not id then return end
+    local owner
+    for key, entry in pairs(claims) do
+        if entry.issued and cardID(entry.card)==id then
+            assert(not owner, "Multiple claims for this card")
+            owner=key
+        end
+    end
+    return owner
+end
+
+function adminDiskOwner(acc)
+    return issuedTo(readClaims(),cardID(acc)), starterBalance
+end
+
 function removeAccount(acc, expected)
     local a, err = account(acc)
     if not a then return false, err end
     if expected ~= nil and a.value ~= cents(expected) then return false, "Balance changed" end
-    saveLifecycle({{path = "/saves/"..a.id}}, a.id, false)
-    return true, tonumber(a.id)
+    local claims=readClaims()
+    local owner=issuedTo(claims,a.id)
+    local changes={{path="/saves/"..a.id}}
+    if owner then
+        claims[owner]=nil
+        changes[#changes+1]={path=claimsPath,data=textutils.serialize(claims)}
+    end
+    -- One journal entry removes the balance, releases the owner and
+    -- retires the disk ID. An interrupted deletion can be replayed safely.
+    saveLifecycle(changes, a.id, false)
+    return true, tonumber(a.id), owner
 end

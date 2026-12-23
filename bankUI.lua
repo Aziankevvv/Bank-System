@@ -274,6 +274,9 @@ local function form(s)
     }
     put(L+1, 9, s.first and "Confirm PIN" or labels[mode], mode == "delete" and rose or dim)
     field(L+1, 10, width-2, s.input, isPin and "_ _ _ _ _" or "", isPin)
+    if mode=="delete" and s.diskOwner then
+        center(L,11,width,"New "..money(s.starter).." card for "..s.diskOwner,amber)
+    end
     local label = (isPin and not s.first or mode == "tra") and "Next" or verbs[mode]
     if mode == "rename" then label = "Save" end
     pair(13, 3, {"cancel","Cancel"}, {"submit",label,mode=="delete" and rose or mint,ink})

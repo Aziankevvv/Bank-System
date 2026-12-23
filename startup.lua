@@ -235,10 +235,19 @@ local function connect()
     end
 end
 
+-- Recreating an ID must never revive an old session or a transfer preview.
+local function revokeCardSessions(id)
+    for sender, session in pairs(sessions) do
+        if session.card == id then sessions[sender] = nil
+        elseif session.pending and session.pending.target == id then session.pending = nil end
+    end
+end
+
 connect()
 pcall(refreshMonitor)
 local function audit(entry)
     entry.admin = true
+    if entry.type=="delete" and entry.result then revokeCardSessions(entry.account) end
     local ok = log(entry)
     pcall(refreshMonitor)
     return ok

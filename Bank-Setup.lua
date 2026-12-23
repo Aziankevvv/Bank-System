@@ -238,10 +238,19 @@ local function connect()
     end
 end
 
+-- Recreating an ID must never revive an old session or a transfer preview.
+local function revokeCardSessions(id)
+    for sender, session in pairs(sessions) do
+        if session.card == id then sessions[sender] = nil
+        elseif session.pending and session.pending.target == id then session.pending = nil end
+    end
+end
+
 connect()
 pcall(refreshMonitor)
 local function audit(entry)
     entry.admin = true
+    if entry.type=="delete" and entry.result then revokeCardSessions(entry.account) end
     local ok = log(entry)
     pcall(refreshMonitor)
     return ok
@@ -652,8 +661,10 @@ return function(config, audit)
             end
         elseif s.page == "delete" then
             if s.input ~= "DELETE" then fail("Type DELETE to confirm") return end
-            local ok, res = bankAPI.removeAccount(s.id, s.balance)
-            if ok then record("delete", "Account deleted") else detail() fail(res) end
+            local ok, res, owner = bankAPI.removeAccount(s.id, s.balance)
+            if ok then
+                record("delete", owner and "Deleted. New disk available." or "Account deleted")
+            else detail() fail(res) end
         elseif s.page == "rename" then
             rename()
         end
@@ -692,6 +703,7 @@ return function(config, audit)
             detail()
             if s.renameList and s.page == "detail" then beginRename("list") end
         elseif id == "pin" or id == "delete" then
+            if id=="delete" then s.diskOwner,s.starter=bankAPI.adminDiskOwner(s.id) end
             page(id)
         elseif id == "dep" or id == "wit" or id == "tra" then
             prepare(id)
@@ -955,6 +967,14 @@ function init()
     end
 end
 
+local function readClaims()
+    recover()
+    if not fs.exists(claimsPath) then return {} end
+    local claims = textutils.unserialize(readText(claimsPath))
+    assert(type(claims) == "table", "Invalid disk claim data")
+    return claims
+end
+
 local function claimOwner(msg)
     local name, uuid = msg.player, msg.uuid
     if type(name) ~= "string" or #name > 16 or not name:match("^[%w_]+$") then
@@ -965,12 +985,7 @@ local function claimOwner(msg)
         uuid = uuid:lower():gsub("-", "")
         if #uuid ~= 32 or uuid:find("[^%da-f]") then return nil, "Invalid player ID" end
     end
-    recover()
-    local claims = {}
-    if fs.exists(claimsPath) then
-        claims = textutils.unserialize(readText(claimsPath))
-        assert(type(claims) == "table", "Invalid disk claim data")
-    end
+    local claims = readClaims()
     local key = name:lower()
     if uuid then
         for id, entry in pairs(claims) do
@@ -1057,7 +1072,7 @@ local function validPin(pin)
 end
 
 -- Reserve before moving stock. Once bound, only this disk can finish setup.
--- The account, name and permanent claim share one recoverable commit.
+-- The account, name and claim share one recoverable commit.
 local starterBalance = 10000
 function diskClaim(sender, msg)
     local claims, key, uuid = claimOwner(msg)
@@ -1072,7 +1087,9 @@ function diskClaim(sender, msg)
             and not fs.exists("/saves/"..old.card) and not getLifecycle()[old.card] then
             return {status="claimed", starter=starterBalance, resume=tonumber(old.card), ticket=old.ticket}
         end
-        return {status=old and "claimed" or "available", starter=starterBalance}
+        local issued=old and old.issued and cardID(old.card)
+        return {status=old and "claimed" or "available", starter=starterBalance,
+            claimedCard=issued and fs.exists("/saves/"..issued) and tonumber(issued) or nil}
     elseif op == "reserve" then
         if old then return {status="claimed"} end
         if msg.version ~= 2 then return {error="Update the player terminal"} end
@@ -1236,12 +1253,39 @@ function adminSetPin(acc, pin)
     return true, tonumber(a.id)
 end
 
+-- A display name can be changed or shared. Only the issued disk ID links
+-- an account to a player's claim. Leave unfinished reservations untouched.
+local function issuedTo(claims, id)
+    if not id then return end
+    local owner
+    for key, entry in pairs(claims) do
+        if entry.issued and cardID(entry.card)==id then
+            assert(not owner, "Multiple claims for this card")
+            owner=key
+        end
+    end
+    return owner
+end
+
+function adminDiskOwner(acc)
+    return issuedTo(readClaims(),cardID(acc)), starterBalance
+end
+
 function removeAccount(acc, expected)
     local a, err = account(acc)
     if not a then return false, err end
     if expected ~= nil and a.value ~= cents(expected) then return false, "Balance changed" end
-    saveLifecycle({{path = "/saves/"..a.id}}, a.id, false)
-    return true, tonumber(a.id)
+    local claims=readClaims()
+    local owner=issuedTo(claims,a.id)
+    local changes={{path="/saves/"..a.id}}
+    if owner then
+        claims[owner]=nil
+        changes[#changes+1]={path=claimsPath,data=textutils.serialize(claims)}
+    end
+    -- One journal entry removes the balance, releases the owner and
+    -- retires the disk ID. An interrupted deletion can be replayed safely.
+    saveLifecycle(changes, a.id, false)
+    return true, tonumber(a.id), owner
 end
 ]====],
     ["bankUI.lua"] = [====[
@@ -1521,6 +1565,9 @@ local function form(s)
     }
     put(L+1, 9, s.first and "Confirm PIN" or labels[mode], mode == "delete" and rose or dim)
     field(L+1, 10, width-2, s.input, isPin and "_ _ _ _ _" or "", isPin)
+    if mode=="delete" and s.diskOwner then
+        center(L,11,width,"New "..money(s.starter).." card for "..s.diskOwner,amber)
+    end
     local label = (isPin and not s.first or mode == "tra") and "Next" or verbs[mode]
     if mode == "rename" then label = "Save" end
     pair(13, 3, {"cancel","Cancel"}, {"submit",label,mode=="delete" and rose or mint,ink})
@@ -1568,13 +1615,19 @@ local function playerIdle(s)
         center(L,13,width,label,dim)
     end
     center(L,16,width,fit(s.diskHint or "",width),s.eligible and aqua or amber)
-    footer(s, s.online and "CASINO BANK   /   SELF SERVICE" or "Modem offline")
+    local status = "CASINO BANK   /   SELF SERVICE"
+    if s.hardware then
+        local target = " / Drive "..fit(s.hardware.drive or "missing",15)
+        status = "Chest "..fit(s.hardware.chest or "missing",width-6-#target)..target
+    end
+    footer(s, s.online and status or "Modem offline")
 end
 
 local function playerIssued(s)
     header(s)
     card(s, "FLOPPY DISK ISSUED", money(s.balance).."  /  #"..s.id, nil, s.visitor.name)
-    center(L,8,width,s.ejected and "Collect your floppy disk" or "Check the drive for your card",aqua)
+    center(L,8,width,s.ejected and "Collect your floppy disk" or
+        s.ejected==nil and "Ejecting your disk..." or "Check the drive for your card",aqua)
     fill(L,9,width,5,surface)
     center(L,10,width,"Don't lose your floppy disk!",amber)
     center(L,11,width,"If you lose it, ask the Casino Owner",white)
@@ -1920,26 +1973,36 @@ local function install(...)
 local source, target = ...
 local hashModule = {"sha256.lua", "0x428a2f98, 0x71374491"}
 local files = {
-    {"bankAPI.lua", "local starterBalance"},
-    {"bankUI.lua", "playerSetup"},
+    {"bankAPI.lua", "function adminDiskOwner"},
+    {"bankUI.lua", "s.diskOwner"},
     hashModule,
-    {"control.lua", "local function beginRename"},
-    {"startup.lua", "Enable this terminal at the bank"},
+    {"control.lua", "bankAPI.adminDiskOwner"},
+    {"startup.lua", "local function revokeCardSessions"},
 }
 local bankID
-local function chooseBank()
-    write("Bank computer ID [6829] > ")
+local function chooseBank(default)
+    default=default or "6829"
+    write("Bank computer ID ["..default.."] > ")
     local input = read()
-    if input == "" then input = "6829" end
+    if input == "" then input = default end
     assert(input:match("^%d+$") and tonumber(input)<=2147483647, "Invalid bank ID")
     bankID = tostring(tonumber(input))
 end
 local function choosePlayer()
-    chooseBank()
+    local previous
+    if fs.exists("/startup.lua") then
+        local old=assert(fs.open("/startup.lua","r"))
+        local code=old.readAll()
+        old.close()
+        if code and code:find("casino_player_v1",1,true) then
+            previous=code:match("local bankServer%s*=%s*(%d+)")
+        end
+    end
+    chooseBank(previous)
     print("Player terminal ID  #"..os.getComputerID())
-    files = {{"bankUI.lua","playerSetup"},
-        {"floppy.lua","function service.activate"},
-        {"player.lua","playerSetup","/startup.lua"}}
+    files = {{"bankUI.lua","s.hardware"},
+        {"floppy.lua","msg.claimedCard"},
+        {"player.lua","s.claimedCard","/startup.lua"}}
 end
 local function chooseLeaderboard()
     write("Install as startup.lua? (y/n) > ")

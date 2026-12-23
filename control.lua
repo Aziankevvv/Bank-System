@@ -364,8 +364,10 @@ return function(config, audit)
             end
         elseif s.page == "delete" then
             if s.input ~= "DELETE" then fail("Type DELETE to confirm") return end
-            local ok, res = bankAPI.removeAccount(s.id, s.balance)
-            if ok then record("delete", "Account deleted") else detail() fail(res) end
+            local ok, res, owner = bankAPI.removeAccount(s.id, s.balance)
+            if ok then
+                record("delete", owner and "Deleted. New disk available." or "Account deleted")
+            else detail() fail(res) end
         elseif s.page == "rename" then
             rename()
         end
@@ -404,6 +406,7 @@ return function(config, audit)
             detail()
             if s.renameList and s.page == "detail" then beginRename("list") end
         elseif id == "pin" or id == "delete" then
+            if id=="delete" then s.diskOwner,s.starter=bankAPI.adminDiskOwner(s.id) end
             page(id)
         elseif id == "dep" or id == "wit" or id == "tra" then
             prepare(id)
