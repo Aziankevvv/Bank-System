@@ -1,26 +1,37 @@
 -- CC:Tweaked. Run with Pastebin, via bank-downloader.lua, or as a bundled release.
 local source, target = ...
+local hashModule = {"sha256.lua", "0x428a2f98, 0x71374491"}
 local files = {
     {"bankAPI.lua", "local starterBalance"},
     {"bankUI.lua", "playerSetup"},
-    {"sha256.lua", "pbkdf2 = pbkdf2"},
+    hashModule,
     {"control.lua", "local function beginRename"},
     {"startup.lua", "Enable this terminal at the bank"},
 }
 local bankID
-local function chooseBank()
-    write("Bank computer ID [6829] > ")
+local function chooseBank(default)
+    default=default or "6829"
+    write("Bank computer ID ["..default.."] > ")
     local input = read()
-    if input == "" then input = "6829" end
+    if input == "" then input = default end
     assert(input:match("^%d+$") and tonumber(input)<=2147483647, "Invalid bank ID")
     bankID = tostring(tonumber(input))
 end
 local function choosePlayer()
-    chooseBank()
+    local previous
+    if fs.exists("/startup.lua") then
+        local old=assert(fs.open("/startup.lua","r"))
+        local code=old.readAll()
+        old.close()
+        if code and code:find("casino_player_v1",1,true) then
+            previous=code:match("local bankServer%s*=%s*(%d+)")
+        end
+    end
+    chooseBank(previous)
     print("Player terminal ID  #"..os.getComputerID())
-    files = {{"bankUI.lua","playerSetup"},
-        {"floppy.lua","function service.activate"},
-        {"player.lua","playerSetup","/startup.lua"}}
+    files = {{"bankUI.lua","s.hardware"},
+        {"floppy.lua","function service.eject"},
+        {"player.lua","Player bank stopped for maintenance","/startup.lua"}}
 end
 local function chooseLeaderboard()
     write("Install as startup.lua? (y/n) > ")
@@ -30,7 +41,22 @@ local function chooseLeaderboard()
     files = {{"leaderboard.lua", "casino_bank_names_v1", boot=="n" and "/leaderboard.lua" or "/startup.lua"}}
 end
 print("CASINO BANK  /  Installation")
-if target == "leaderboard" then
+if target == "bank" and fs.exists("/startup.lua") and fs.exists("/sha256.lua") then
+    local old = assert(fs.open("/sha256.lua", "r"))
+    local code = old.readAll()
+    old.close()
+    if code and code:find("math.fmod(2 ^ p, p)", 1, true) then
+        print("Found a version that can freeze on boot.")
+        print("Repair keeps all settings and player IDs.")
+        write("Repair sha256.lua only? [Y/n] > ")
+        local answer = read():lower()
+        if answer=="" or answer=="y" or answer=="j" then
+            files = {hashModule}
+        elseif answer~="n" then
+            error("Canceled", 0)
+        end
+    end
+elseif target == "leaderboard" then
     chooseLeaderboard()
 elseif target == "player" then
     choosePlayer()

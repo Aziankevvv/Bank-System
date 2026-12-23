@@ -321,13 +321,19 @@ local function playerIdle(s)
         center(L,13,width,label,dim)
     end
     center(L,16,width,fit(s.diskHint or "",width),s.eligible and aqua or amber)
-    footer(s, s.online and "CASINO BANK   /   SELF SERVICE" or "Modem offline")
+    local status = "CASINO BANK   /   SELF SERVICE"
+    if s.hardware then
+        local target = " / Drive "..fit(s.hardware.drive or "missing",15)
+        status = "Chest "..fit(s.hardware.chest or "missing",width-6-#target)..target
+    end
+    footer(s, s.online and status or "Modem offline")
 end
 
 local function playerIssued(s)
     header(s)
     card(s, "FLOPPY DISK ISSUED", money(s.balance).."  /  #"..s.id, nil, s.visitor.name)
-    center(L,8,width,s.ejected and "Collect your floppy disk" or "Check the drive for your card",aqua)
+    center(L,8,width,s.ejected and "Collect your floppy disk" or
+        s.ejected==nil and "Ejecting your disk..." or "Check the drive for your card",aqua)
     fill(L,9,width,5,surface)
     center(L,10,width,"Don't lose your floppy disk!",amber)
     center(L,11,width,"If you lose it, ask the Casino Owner",white)

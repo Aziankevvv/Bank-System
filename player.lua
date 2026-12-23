@@ -220,19 +220,36 @@ while true do
     local tick=event=="timer" and a==timer
     if tick then timer=os.startTimer(0.13) end
     local redraw=true
-    if event=="terminate" or (event=="key" and a==keys.f12) then
+    if (event=="terminate" or (event=="key" and a==keys.f8)) and peripheral.getType(modem)~="modem" then
+        -- Maintenance requires physical access to the bank modem. A customer
+        -- at the keyboard should only be able to sign out.
+        dispenser.cancel(s)
+        if s.token then send({action="logout",token=s.token,request="logout"}) end
+        if term.isColor() and term.nativePaletteColor then
+            for i=0,15 do term.setPaletteColor(2^i,term.nativePaletteColor(2^i)) end
+        end
+        term.setCursorBlink(false)
+        term.setBackgroundColor(colors.black)
+        term.setTextColor(colors.white)
+        term.clear()
+        term.setCursorPos(1,1)
+        print("Player bank stopped for maintenance.")
+        return
+    elseif event=="terminate" or (event=="key" and a==keys.f12) then
         reset()
+    elseif event=="key" and a==keys.f8 and s.page=="playerIdle" then
+        notice("Remove the top modem, then press F8")
     elseif s.page=="playerIssued" then
         -- Ignore the outgoing disk's automatic insert and eject events.
         if tick then
             s.tick=s.tick+1
-            if not diskID() then s.cleared=true end
+            dispenser.eject(s)
             if now()-s.issuedAt>=20000 or (s.cleared and diskID()) then
                 if s.cleared then s.id=nil end
                 reset()
             end
         elseif event=="disk_eject" and (a==drive or a==s.output) then
-            s.cleared=true
+            dispenser.eject(s)
         elseif event=="disk" and a==drive and s.cleared and diskID() then
             s.id=nil
             reset()

@@ -223,19 +223,36 @@ while true do
     local tick=event=="timer" and a==timer
     if tick then timer=os.startTimer(0.13) end
     local redraw=true
-    if event=="terminate" or (event=="key" and a==keys.f12) then
+    if (event=="terminate" or (event=="key" and a==keys.f8)) and peripheral.getType(modem)~="modem" then
+        -- Maintenance requires physical access to the bank modem. A customer
+        -- at the keyboard should only be able to sign out.
+        dispenser.cancel(s)
+        if s.token then send({action="logout",token=s.token,request="logout"}) end
+        if term.isColor() and term.nativePaletteColor then
+            for i=0,15 do term.setPaletteColor(2^i,term.nativePaletteColor(2^i)) end
+        end
+        term.setCursorBlink(false)
+        term.setBackgroundColor(colors.black)
+        term.setTextColor(colors.white)
+        term.clear()
+        term.setCursorPos(1,1)
+        print("Player bank stopped for maintenance.")
+        return
+    elseif event=="terminate" or (event=="key" and a==keys.f12) then
         reset()
+    elseif event=="key" and a==keys.f8 and s.page=="playerIdle" then
+        notice("Remove the top modem, then press F8")
     elseif s.page=="playerIssued" then
         -- Ignore the outgoing disk's automatic insert and eject events.
         if tick then
             s.tick=s.tick+1
-            if not diskID() then s.cleared=true end
+            dispenser.eject(s)
             if now()-s.issuedAt>=20000 or (s.cleared and diskID()) then
                 if s.cleared then s.id=nil end
                 reset()
             end
         elseif event=="disk_eject" and (a==drive or a==s.output) then
-            s.cleared=true
+            dispenser.eject(s)
         elseif event=="disk" and a==drive and s.cleared and diskID() then
             s.id=nil
             reset()
@@ -600,13 +617,19 @@ local function playerIdle(s)
         center(L,13,width,label,dim)
     end
     center(L,16,width,fit(s.diskHint or "",width),s.eligible and aqua or amber)
-    footer(s, s.online and "CASINO BANK   /   SELF SERVICE" or "Modem offline")
+    local status = "CASINO BANK   /   SELF SERVICE"
+    if s.hardware then
+        local target = " / Drive "..fit(s.hardware.drive or "missing",15)
+        status = "Chest "..fit(s.hardware.chest or "missing",width-6-#target)..target
+    end
+    footer(s, s.online and status or "Modem offline")
 end
 
 local function playerIssued(s)
     header(s)
     card(s, "FLOPPY DISK ISSUED", money(s.balance).."  /  #"..s.id, nil, s.visitor.name)
-    center(L,8,width,s.ejected and "Collect your floppy disk" or "Check the drive for your card",aqua)
+    center(L,8,width,s.ejected and "Collect your floppy disk" or
+        s.ejected==nil and "Ejecting your disk..." or "Check the drive for your card",aqua)
     fill(L,9,width,5,surface)
     center(L,10,width,"Don't lose your floppy disk!",amber)
     center(L,11,width,"If you lose it, ask the Casino Owner",white)
@@ -816,7 +839,8 @@ local function output(reader, config)
 end
 
 local function isFloppy(item)
-    return type(item) == "table" and item.name == "computercraft:disk" and
+    return type(item) == "table" and
+        (item.name=="computercraft:disk" or item.name=="computercraft:disk_expanded") and
         type(item.count) == "number" and item.count > 0
 end
 
@@ -840,60 +864,105 @@ local blankColours = {
     ["17816fdc60581e1d177e4f6d22a513e2"]=true, -- e57fd8
     ["3db0d9762838bf56b00f7afe205dae3e"]=true, -- f2b233
     ["9154bed8ac3284522cd8aa595b4cab20"]=true, -- f0f0f0
+    -- Plethora on 1.12 uses a lowercase "color" tag on disk_expanded.
+    ["3a728686c303740ee71d58c4278364cf"]=true, -- 111111
+    ["9cfe9515271fd9a082d86c53aafcd54a"]=true, -- cc4c4c
+    ["31ce21194e4275bab486b8c25b088975"]=true, -- 57A64E
+    ["ab4e6dedb6a4aca89df9545dbb13253d"]=true, -- 7f664c
+    ["27e3120fac06bb35c87b11851d07bd20"]=true, -- 3366cc
+    ["905fa30f626c35bc779c2eb857a7135e"]=true, -- b266e5
+    ["af6f71409c892b0fba497e1662cfbef2"]=true, -- 4c99b2
+    ["4349b4c12ff059b417e511707f167f02"]=true, -- 999999
+    ["1412f1bf740c207389a5ffcc7960da71"]=true, -- 4c4c4c
+    ["7ff3d9b9e1a6f2286a411c36a2947a75"]=true, -- f2b2cc
+    ["bb76360f7c7e8029522b5247dba68670"]=true, -- 7fcc19
+    ["af7464bc477da469cfafe8d480d93dd7"]=true, -- dede6c
+    ["44c7611159ffaca44703eeedf0ad6d44"]=true, -- 99b2f2
+    ["bb1f21b48932863528e1b51d6fff7cac"]=true, -- e57fd8
+    ["49e582ef1ad9388a2d7c84414973a854"]=true, -- f2b233
+    ["767c6e0ebfc3503c087d1faed866d70b"]=true, -- f0f0f0
 }
 
 local function blank(chest, slot, item, config)
     if not isFloppy(item) then return false end
+    local inspect = chest.getItemDetail or chest.getItemMeta
     local detail = item
-    if chest.getItemDetail then detail = safe(chest.getItemDetail, slot) end
-    if not isFloppy(detail) then return false end
+    if inspect then detail = safe(inspect, slot) end
+    if not isFloppy(detail) or item.name~=detail.name then return false end
     for _, data in ipairs({item,detail}) do
-        if data.diskID or data.diskId or data.DiskId or data.label or data.components then return false end
-        local tag = data.nbt
+        local assigned = data.diskID or data.diskId or data.DiskId
+        if (assigned~=nil and assigned~=-1) or (data.label and data.label~="") or data.components then return false end
+        if data.damage and data.damage~=0 then return false end
+        local tag = data.nbt or data.nbtHash
         if tag and not blankColours[tag] and tag ~= config.blankNbt then return false end
     end
+    if item.name=="computercraft:disk_expanded" and not
+        (item.nbtHash or detail.nbtHash or item.nbt or detail.nbt) then return false end
     return true
 end
 
-local function stock(config)
-    local wired, adjacent = {}, {}
+-- A remote inventory sees the drive's cable address ("drive_7"), while an
+-- adjacent inventory may see a computer side ("bottom"). Never mix them.
+local function stock(config, reader, drive, hw)
+    local wired, adjacent, missing = {}, {}, nil
     for _, name in ipairs(safe(peripheral.getNames) or {}) do
-        local kind = peripheral.getType(name) or ""
-        if name == config.stockChest or (not config.stockChest and
-            (kind:lower():find("chest",1,true) or name:lower():find("chest",1,true))) then
+        local kind = safe(peripheral.getType,name)
+        if kind and kind~="drive" and (not config.stockChest or name==config.stockChest) then
             local chest = safe(peripheral.wrap,name)
-            if chest and chest.list and chest.pushItems then
-                local list = sides[name] and adjacent or wired
-                list[#list+1] = chest
+            -- Modded containers can have a generic name. Detect inventory
+            -- methods, and never move anything from a drive or a turtle.
+            if chest and type(chest.list)=="function" and not chest.getDiskID and kind~="turtle" then
+                hw.chest = name
+                if not chest.pushItems then
+                    missing = "Chest needs item transfer support"
+                elseif not sides[name] then
+                    if not sides[drive] then wired[#wired+1] = {name=name, device=chest}
+                    else missing = "Right-click the drive's wired modem" end
+                elseif sides[reader] and (not config.outputDrive or sides[drive]) then
+                    adjacent[#adjacent+1] = {name=name, device=chest}
+                else
+                    missing = "Right-click the chest's wired modem"
+                end
             end
         end
     end
-    local choices = #wired > 0 and wired or adjacent
-    if #choices == 0 then return nil, "Connect a supply chest" end
+    if #wired==0 and #adjacent==0 then
+        return nil, missing or (config.stockChest and "Check stockChest in startup.lua"
+            or "Right-click the chest's wired modem")
+    end
+    local choices = #wired>0 and wired or adjacent
+    local target = #wired>0 and drive or config.outputDrive or reader
     local result
-    for _, chest in ipairs(choices) do
+    hw.drive = target
+    for _, source in ipairs(choices) do
+        local chest = source.device
         local items = safe(chest.list)
-        if not items then return nil, "Check the chest connection" end
+        if type(items)~="table" then return nil, "Check the chest connection" end
         for slot, item in pairs(items) do
-            if blank(chest,slot,item,config) then
-                if result then return nil, "Set stockChest in startup.lua" end
-                result = {chest=chest, slot=slot}
+            if type(slot)=="number" and blank(chest,slot,item,config) then
+                if result then
+                    hw.chest="multiple"
+                    return nil,"Set stockChest in startup.lua"
+                end
+                result = {chest=chest, name=source.name, slot=slot, drive=target}
                 break
             end
         end
     end
     if not result then return nil, "Out of disks. Load unused blanks." end
+    hw.chest=result.name
     return result
 end
 
-local function ready(config, reader)
+local function ready(config, reader, s)
+    s.hardware = {}
     local drive, err = output(reader, config)
     if not drive then return nil, err end
     if peripheral.getType(drive) ~= "drive" then return nil, "Connect the disk drive" end
-    if safe(disk.isPresent, drive) ~= false then return nil, "Empty the disk drive first" end
-    local supply, problem = stock(config)
+    s.hardware.drive=drive
+    local supply, problem = stock(config,reader,drive,s.hardware)
     if not supply then return nil, problem end
-    supply.drive = drive
+    if safe(disk.isPresent, supply.drive) ~= false then return nil, "Empty the disk drive first" end
     return supply
 end
 
@@ -1004,7 +1073,7 @@ return function(config, send, now, page)
         if not same(person,s.visitor) then
             service.cancel(s)
             s.visitor, s.eligible, s.retryAt, s.message = person,nil,nil,nil
-            s.diskHint, s.resume, s.ticket, s.starter = hint,nil,nil,nil
+            s.diskHint, s.resume, s.ticket, s.starter, s.hardware = hint,nil,nil,nil,nil
         end
         if not person then return end
         if not s.online then s.diskHint = "Modem offline" return end
@@ -1020,14 +1089,18 @@ return function(config, send, now, page)
             service.poll(s)
             return
         end
-        local supply, problem = ready(config, reader)
+        local supply, problem = ready(config, reader, s)
         if not supply then s.diskHint=problem return end
         ask(s,"reserve")
+        if s.claim then s.claim.output,s.claim.source=supply.drive,supply.name end
     end
 
     local function loadDisk(s, p, reader)
         -- Check both the visitor and the actual stock slot after the round trip.
-        local supply, problem = ready(config, reader)
+        local supply, problem = ready(config, reader, s)
+        if supply and (supply.drive~=p.output or supply.name~=p.source) then
+            supply, problem = nil,"Hardware changed. Try again."
+        end
         if not same(visitor(config.radius), p.person) then
             supply, problem = nil,"Player changed. Try again."
         end
@@ -1042,7 +1115,8 @@ return function(config, send, now, page)
                     -- Losing the connection mid-transfer makes delivery uncertain.
                     local after=safe(supply.chest.list)
                     local item=after and after[supply.slot]
-                    if not isFloppy(item) or item.count~=items[supply.slot].count then moved=nil end
+                    if not isFloppy(item) or item.count~=items[supply.slot].count then moved=nil
+                    else problem="Wire chest and drive to the same cable" end
                 end
             end
         end
@@ -1063,6 +1137,23 @@ return function(config, send, now, page)
         return service.poll(s)
     end
 
+    -- eject() queues the physical drop for a later game tick. Only report
+    -- delivery once the output drive is empty, and retry only the same ID.
+    function service.eject(s)
+        if s.cleared then return end
+        if safe(disk.isPresent,s.output)==false then
+            s.ejected,s.cleared=true,true
+        elseif safe(disk.getID,s.output)~=s.id then
+            s.ejected=false
+        elseif now()-s.issuedAt>=3000 then
+            s.ejected=false
+        elseif not s.nextEject or now()>=s.nextEject then
+            s.nextEject=now()+1000
+            safe(disk.eject,s.output)
+            if safe(disk.isPresent,s.output)==false then s.ejected,s.cleared=true,true end
+        end
+    end
+
     function service.response(s, msg, reader)
         local p = s.claim
         if not p or type(msg)~="table" or msg.request~=p.id then return end
@@ -1073,7 +1164,8 @@ return function(config, send, now, page)
             s.diskHint = msg.error or "Update the bank computer"
         elseif p.op=="status" and msg.status=="available" and type(msg.starter)=="number" then
             s.eligible,s.starter = true,msg.starter
-            s.diskHint="One free floppy disk per player"
+            local supply, problem=ready(config,reader,s)
+            s.diskHint=supply and "One free floppy disk per player" or problem
         elseif msg.status=="claimed" then
             s.eligible=false
             s.resume,s.ticket,s.starter=msg.resume,msg.ticket,msg.starter
@@ -1088,10 +1180,10 @@ return function(config, send, now, page)
         elseif p.op=="activate" and msg.status=="issued" and msg.card==s.id and msg.balance==s.starter then
             if safe(disk.getID,s.output)==s.id then
                 safe(disk.setLabel,s.output,s.visitor.name)
-                s.ejected=pcall(disk.eject,s.output)
             end
             s.setup,s.ticket,s.resume,s.first=nil,nil,nil,nil
             s.issuedAt,s.balance=now(),msg.balance
+            service.eject(s)
             page("playerIssued")
         else
             if s.setup then return "Check with the Casino Owner" end
@@ -1105,27 +1197,38 @@ end
 local function install(...)
 -- CC:Tweaked. Run with Pastebin, via bank-downloader.lua, or as a bundled release.
 local source, target = ...
+local hashModule = {"sha256.lua", "0x428a2f98, 0x71374491"}
 local files = {
     {"bankAPI.lua", "local starterBalance"},
     {"bankUI.lua", "playerSetup"},
-    {"sha256.lua", "pbkdf2 = pbkdf2"},
+    hashModule,
     {"control.lua", "local function beginRename"},
     {"startup.lua", "Enable this terminal at the bank"},
 }
 local bankID
-local function chooseBank()
-    write("Bank computer ID [6829] > ")
+local function chooseBank(default)
+    default=default or "6829"
+    write("Bank computer ID ["..default.."] > ")
     local input = read()
-    if input == "" then input = "6829" end
+    if input == "" then input = default end
     assert(input:match("^%d+$") and tonumber(input)<=2147483647, "Invalid bank ID")
     bankID = tostring(tonumber(input))
 end
 local function choosePlayer()
-    chooseBank()
+    local previous
+    if fs.exists("/startup.lua") then
+        local old=assert(fs.open("/startup.lua","r"))
+        local code=old.readAll()
+        old.close()
+        if code and code:find("casino_player_v1",1,true) then
+            previous=code:match("local bankServer%s*=%s*(%d+)")
+        end
+    end
+    chooseBank(previous)
     print("Player terminal ID  #"..os.getComputerID())
-    files = {{"bankUI.lua","playerSetup"},
-        {"floppy.lua","function service.activate"},
-        {"player.lua","playerSetup","/startup.lua"}}
+    files = {{"bankUI.lua","s.hardware"},
+        {"floppy.lua","function service.eject"},
+        {"player.lua","Player bank stopped for maintenance","/startup.lua"}}
 end
 local function chooseLeaderboard()
     write("Install as startup.lua? (y/n) > ")
@@ -1135,7 +1238,22 @@ local function chooseLeaderboard()
     files = {{"leaderboard.lua", "casino_bank_names_v1", boot=="n" and "/leaderboard.lua" or "/startup.lua"}}
 end
 print("CASINO BANK  /  Installation")
-if target == "leaderboard" then
+if target == "bank" and fs.exists("/startup.lua") and fs.exists("/sha256.lua") then
+    local old = assert(fs.open("/sha256.lua", "r"))
+    local code = old.readAll()
+    old.close()
+    if code and code:find("math.fmod(2 ^ p, p)", 1, true) then
+        print("Found a version that can freeze on boot.")
+        print("Repair keeps all settings and player IDs.")
+        write("Repair sha256.lua only? [Y/n] > ")
+        local answer = read():lower()
+        if answer=="" or answer=="y" or answer=="j" then
+            files = {hashModule}
+        elseif answer~="n" then
+            error("Canceled", 0)
+        end
+    end
+elseif target == "leaderboard" then
     chooseLeaderboard()
 elseif target == "player" then
     choosePlayer()
