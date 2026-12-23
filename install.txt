@@ -1,43 +1,58 @@
 -- CC:Tweaked. Run with Pastebin, via bank-downloader.lua, or as a bundled release.
 local source, target = ...
 local files = {
-    {"bankAPI.lua", "function adminRename"},
-    {"bankUI.lua", "ID oder Name suchen"},
+    {"bankAPI.lua", "local starterBalance"},
+    {"bankUI.lua", "playerSetup"},
     {"sha256.lua", "pbkdf2 = pbkdf2"},
     {"control.lua", "local function beginRename"},
-    {"startup.lua", "bankAPI.broadcastAccounts"},
+    {"startup.lua", "Enable this terminal at the bank"},
 }
 local bankID
-local function chooseLeaderboard()
-    write("Als startup.lua installieren? (j/n) > ")
-    local boot = read():lower()
-    assert(boot=="j" or boot=="y" or boot=="n", "Abgebrochen")
-    write("Computer-ID der Bank [6829] > ")
+local function chooseBank()
+    write("Bank computer ID [6829] > ")
     local input = read()
     if input == "" then input = "6829" end
-    assert(input:match("^%d+$") and tonumber(input)<=2147483647, "Ungueltige Bank-ID")
+    assert(input:match("^%d+$") and tonumber(input)<=2147483647, "Invalid bank ID")
     bankID = tostring(tonumber(input))
+end
+local function choosePlayer()
+    chooseBank()
+    print("Player terminal ID  #"..os.getComputerID())
+    files = {{"bankUI.lua","playerSetup"},
+        {"floppy.lua","function service.activate"},
+        {"player.lua","playerSetup","/startup.lua"}}
+end
+local function chooseLeaderboard()
+    write("Install as startup.lua? (y/n) > ")
+    local boot = read():lower()
+    assert(boot=="j" or boot=="y" or boot=="n", "Canceled")
+    chooseBank()
     files = {{"leaderboard.lua", "casino_bank_names_v1", boot=="n" and "/leaderboard.lua" or "/startup.lua"}}
 end
 print("CASINO BANK  /  Installation")
 if target == "leaderboard" then
     chooseLeaderboard()
+elseif target == "player" then
+    choosePlayer()
 elseif type(source) ~= "function" then
-    print("1  Bankcomputer")
+    print("1  Bank computer")
     print("2  Leaderboard")
-    write("Auswahl > ")
+    print("3  Player terminal")
+    write("Choose > ")
     local choice = read()
     if choice == "2" then
         chooseLeaderboard()
+    elseif choice == "3" then
+        choosePlayer()
     elseif choice ~= "1" then
-        error("Abgebrochen", 0)
+        error("Canceled", 0)
     end
-    assert(http and http.get, "HTTP ist deaktiviert")
+    assert(http and http.get, "HTTP is disabled")
     source = function(name)
-        write("Pastebin-ID fuer "..name.." > ")
+        write("Pastebin ID for "..name.." > ")
         local input = read():gsub("^%s+", ""):gsub("%s+$", "")
         local id = input:match("pastebin%.com/raw/([%w]+)") or input:match("pastebin%.com/([%w]+)") or input:match("^([%w]+)$")
-        assert(id and #id==8, "Ungueltige Pastebin-ID")
+        assert(id and #id==8, "Invalid Pastebin ID")
         local response = assert(http.get("https://pastebin.com/raw/"..id))
         local data = response.readAll()
         response.close()
@@ -45,19 +60,37 @@ elseif type(source) ~= "function" then
     end
 end
 
+local terminalList
+if files[1][1]=="bankAPI.lua" then
+    print("Allow player terminals to issue $10,000 cards.")
+    print("Enter terminal IDs separated by spaces.")
+    write("Player IDs [Enter to disable issuance] > ")
+    local ids = {}
+    for id in read():gmatch("%S+") do
+        assert(id:match("^%d+$") and tonumber(id)<=2147483647, "Invalid terminal ID")
+        ids[#ids+1] = "["..tonumber(id).."]=true"
+    end
+    if #ids>0 then terminalList = "{"..table.concat(ids,",").."}" end
+end
+
 -- Validate everything before changing installed files. Only replace programs.
 for _, file in ipairs(files) do
     local name, marker = file[1], file[2]
     file.path = file[3] or "/"..name
     file.data = source(name)
-    assert(file.data and file.data:find(marker, 1, true), "Falsche Datei: "..name)
-    if bankID then
+    assert(file.data and file.data:find(marker, 1, true), "Wrong file - "..name)
+    if bankID and (name == "player.lua" or name == "leaderboard.lua") then
         local count
         file.data, count = file.data:gsub("bankServer%s*=%s*%d+", "bankServer = "..bankID, 1)
-        assert(count==1, "Bank-ID konnte nicht gesetzt werden")
+        assert(count==1, "Could not set the bank ID")
+    end
+    if terminalList and name=="startup.lua" then
+        local count
+        file.data, count = file.data:gsub("playerComputers = nil", "playerComputers = "..terminalList, 1)
+        assert(count==1, "Could not set the player terminal IDs")
     end
     assert(load(file.data, "@"..name, "t", {}))
-    assert(not fs.isDir(file.path) and not fs.isReadOnly(file.path), "Nicht beschreibbar: "..file.path)
+    assert(not fs.isDir(file.path) and not fs.isReadOnly(file.path), "Cannot write to "..file.path)
 end
 
 local backup = "/casino-update-backup-"..tostring(os.epoch("utc"))
@@ -88,11 +121,15 @@ if not ok then
             if file.copy then fs.copy(file.copy, file.path) end
         end
     end
-    printError("Installation fehlgeschlagen: "..tostring(err))
-    printError("Sicherung: "..backup)
+    printError("Installation failed - "..tostring(err))
+    printError("Backup saved in "..backup)
     return
 end
-print("Installation abgeschlossen.")
-print("Sicherung: "..backup)
-print("Daten und Konten bleiben erhalten.")
-print("Diskette entfernen, dann reboot eingeben.")
+print("Installation complete.")
+print("Backup saved in "..backup)
+print("Accounts and data kept intact.")
+if files[1][1]=="bankUI.lua" then
+    print("Before reboot, run the following command")
+    print("set shell.allow_disk_startup false")
+end
+print("Remove the disk and type reboot.")
