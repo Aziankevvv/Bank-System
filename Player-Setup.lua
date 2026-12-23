@@ -3,15 +3,32 @@ local files = {
     ["player.lua"] = [====[
 -- Casino Bank | Dedicated player terminal. Install on a separate computer.
 local bankServer = 6829
-local drive, modem = "bottom", "top"
+local reader, modem = "bottom", "top"
+-- Leave names unset for one automatic supply chest and one wired drive.
+local dispenserConfig = {radius=3, stockChest=nil, outputDrive=nil, blankNbt=nil}
+local drive = reader
 local protocol = "casino_player_v1"
 local draw = dofile("/bankUI.lua")
 local s, buttons, pending, sequence = {}, {}, nil, 0
 local function now() return os.epoch("utc") end
 local function diskID()
-    if peripheral.getType(drive) == "drive" then return disk.getID(drive) end
+    if peripheral.getType(drive) == "drive" then
+        local id = disk.getID(drive)
+        if type(id)=="number" and id>=0 then return id end
+    end
 end
 local function connect()
+    drive = reader
+    if peripheral.getType(reader) ~= "drive" and peripheral.getNames then
+        local found
+        for _, name in ipairs(peripheral.getNames()) do
+            if peripheral.getType(name)=="drive" then
+                if found then found=nil break end
+                found=name
+            end
+        end
+        drive = found or reader
+    end
     s.online = peripheral.getType(modem) == "modem" and pcall(rednet.open,modem) and rednet.isOpen(modem)
     s.drive = peripheral.getType(drive) == "drive"
 end
@@ -26,14 +43,41 @@ local function send(data)
     local ok, sent = pcall(rednet.send,bankServer,data,protocol)
     return ok and sent
 end
-local function reset(eject)
+local dispenser = dofile("/floppy.lua")(dispenserConfig, send, now, page)
+-- Ejection happens on the next game tick. Remember which card is leaving
+-- so the wired and direct views of a drive cannot trigger a second login.
+local returning
+local function reset()
+    if s.setup or s.page=="playerIssued" then returning=s.id end
+    dispenser.cancel(s)
     if s.token then send({action="logout",token=s.token,request="logout"}) end
-    if eject and s.id and s.id == diskID() then pcall(disk.eject,drive) end
+    local old=s
     pending = nil
     s = {player=true,tick=0,last=now()}
     connect()
-    s.id = diskID()
-    page(s.id and "playerPin" or "playerIdle")
+    local id = diskID()
+    if not id then returning=nil end
+    if id and id~=returning then
+        s.id = id
+        if old.page=="playerIdle" and old.resume==id then
+            s.visitor,s.resume,s.ticket,s.starter = old.visitor,old.resume,old.ticket,old.starter
+            s.scanAt=now()+800
+            if dispenser.resume(s,drive) then return end
+        end
+        returning=id
+        local ok=pcall(disk.eject,drive)
+        page("playerPin")
+        if not ok then notice("Please take your card",true) end
+    else
+        page("playerIdle")
+        dispenser.poll(s)
+    end
+end
+local function checkIssue(problem)
+    if problem then
+        reset()
+        notice(problem,true)
+    end
 end
 local function request(action)
     if not s.online then connect() end
@@ -53,7 +97,10 @@ local function response(msg)
     local action = pending.action
     if msg.error then
         pending=nil
-        if msg.locked or action=="login" then reset(false)
+        if action=="login" then
+            if msg.locked then s.attempts=(s.attempts or 0)+1 end
+            if (s.attempts or 0)>=3 then reset() else page("playerPin") end
+        elseif msg.locked then reset()
         else
             if type(msg.balance)=="number" then s.balance=msg.balance end
             page("playerAccount")
@@ -64,7 +111,10 @@ local function response(msg)
     if type(msg.balance)~="number" or not (msg.balance>=0 and msg.balance<1e12) then return end
     if action=="login" and type(msg.token)~="string" then return end
     pending=nil
-    if action=="login" then s.token=msg.token end
+    if action=="login" then
+        s.token=msg.token
+        dispenser.observeLogin(s)
+    end
     s.balance = msg.balance
     s.name = type(msg.name)=="string" and msg.name:sub(1,32) or nil
     if action=="review" then
@@ -78,7 +128,7 @@ local function response(msg)
     end
 end
 local function edit(text)
-    if s.page=="playerPin" then
+    if s.page=="playerPin" or s.page=="playerSetup" then
         if text:find("%D") or #text>5 then notice("Enter 5 digits",true) return end
     elseif s.page=="playerTarget" then
         if text:find("%D") or #text>10 then notice("Enter a numeric card ID",true) return end
@@ -90,7 +140,19 @@ local function edit(text)
     s.input,s.message,s.focus=text,nil,nil
 end
 local function submit()
-    if s.page=="playerPin" then
+    if s.page=="playerSetup" then
+        if #s.input~=5 then notice("Choose a 5-digit PIN",true) return end
+        if not s.first then
+            s.first=s.input
+            page("playerSetup")
+        elseif s.first~=s.input then
+            s.first=nil
+            page("playerSetup")
+            notice("PINs do not match. Try again.",true)
+        else
+            checkIssue(dispenser.activate(s,s.input))
+        end
+    elseif s.page=="playerPin" then
         if #s.input~=5 then notice("Enter your 5-digit PIN",true) return end
         request("login")
     elseif s.page=="playerTarget" then
@@ -110,12 +172,14 @@ local function submit()
     end
 end
 local function activate(id)
-    if id=="logout" then reset(true) return end
+    if id=="getDisk" then dispenser.start(s,drive) return end
+    if id=="done" and s.page=="playerIssued" then reset() return end
+    if id=="logout" then reset() return end
     if pending or not s.id then return end
     s.flash,s.flashUntil=id,s.tick+2
     if id=="submit" then submit()
     elseif id=="cancel" or id=="back" then
-        if s.page=="playerPin" then reset(true)
+        if s.page=="playerPin" or s.page=="playerSetup" then reset()
         elseif s.page=="playerAmount" then page("playerTarget")
         elseif s.page=="confirm" then page("playerAmount")
         else page("playerAccount") end
@@ -126,7 +190,7 @@ local function activate(id)
     elseif id:match("^[%d.]$") then edit(s.input..id) end
 end
 local function input(event,a,b,c)
-    if not s.id or #buttons==0 then return end
+    if #buttons==0 then return end
     s.last=now()
     if event=="mouse_click" and a==1 then
         s.focus=nil
@@ -146,11 +210,12 @@ local function input(event,a,b,c)
             local step=(a==keys.left or a==keys.up) and -1 or 1
             s.focus=buttons[(index+step-1)%#buttons+1].id
         elseif (a==keys.enter or a==keys.numPadEnter) and not b then
-            activate(s.focus or (s.page=="playerAccount" and "transfer" or "submit"))
+            activate(s.focus or (s.page=="playerIdle" and "getDisk" or s.page=="playerIssued" and "done"
+                or s.page=="playerAccount" and "transfer" or "submit"))
         end
     end
 end
-reset(false)
+reset()
 local timer=os.startTimer(0.13)
 buttons=draw(s)
 while true do
@@ -159,27 +224,52 @@ while true do
     if tick then timer=os.startTimer(0.13) end
     local redraw=true
     if event=="terminate" or (event=="key" and a==keys.f12) then
-        reset(true)
-    elseif (event=="disk_eject" and a==drive) or (s.id and diskID()~=s.id) then
-        reset(false)
-    elseif s.id and now()-s.last>=60000 then
-        reset(true)
+        reset()
+    elseif s.page=="playerIssued" then
+        -- Ignore the outgoing disk's automatic insert and eject events.
+        if tick then
+            s.tick=s.tick+1
+            if not diskID() then s.cleared=true end
+            if now()-s.issuedAt>=20000 or (s.cleared and diskID()) then
+                if s.cleared then s.id=nil end
+                reset()
+            end
+        elseif event=="disk_eject" and (a==drive or a==s.output) then
+            s.cleared=true
+        elseif event=="disk" and a==drive and s.cleared and diskID() then
+            s.id=nil
+            reset()
+        elseif (event=="mouse_click" or event=="key") and now()-s.issuedAt>500 then
+            input(event,a,b,c)
+        end
+    elseif (s.id or s.setup) and now()-s.last>=60000 then
+        reset()
         notice("Signed out due to inactivity")
     elseif pending and now()>=pending.deadline then
         local transfer=pending.action=="send"
-        reset(false)
+        reset()
         notice(transfer and "Check balance before sending again" or "Bank did not respond",true)
     elseif event=="rednet_message" and a==bankServer and c==protocol then
-        response(b)
-    elseif event=="disk" and a==drive then
-        reset(false)
-        if not s.id then notice("Please insert an ID card",true) end
+        if s.claim then checkIssue(dispenser.response(s,b,drive))
+        else response(b) end
+    elseif event=="disk_eject" and (a==drive or a==s.output) then
+        returning=nil
+        if s.setup then checkIssue(dispenser.poll(s)) end
+    elseif event=="disk" and (a==drive or a==s.output) then
+        if s.setup then checkIssue(dispenser.poll(s))
+        elseif diskID() and diskID()~=returning then reset()
+        elseif not diskID() and not s.id then notice("Please insert an ID card",true) end
     elseif event=="peripheral" or event=="peripheral_detach" then
-        if a==drive or a==modem then reset(false) end
+        if a==drive or a==modem or (s.page=="playerIdle" and not s.claim) then reset() end
     elseif tick then
         s.tick=s.tick+1
         if s.message and now()>=s.untilTime then s.message=nil end
-        if not s.id and diskID() then reset(false) end
+        if not s.setup then
+            local id=diskID()
+            if not id then returning=nil
+            elseif id~=returning then reset() end
+        end
+        checkIssue(dispenser.poll(s))
     elseif event=="mouse_click" or event=="key" or event=="char" or event=="paste" then
         input(event,a,b,c)
     elseif event~="term_resize" then redraw=false end
@@ -305,7 +395,7 @@ local function header(s, title, back)
         put(L+5, 1, "CASINO BANK", white)
     end
     if s.player then
-        if s.id and s.page ~= "playerAccount" then button("logout", R-9, 1, 10, 1, "Sign out", wine, rose)
+        if s.token and s.page ~= "playerAccount" then button("logout", R-9, 1, 10, 1, "Sign out", wine, rose)
         else right(R, 1, "PLAYER", aqua) end
     elseif s.unlocked then
         button("lock", R-8, 1, 9, 1, "Lock", raised, white)
@@ -497,31 +587,54 @@ end
 
 local function playerIdle(s)
     header(s)
-    card(s, "PLAYER BANKING", "Welcome")
-    local offset = math.floor(1.5+1.5*math.sin(s.tick*0.4))
-    local x = math.floor((W-14)/2)
-    fill(x, 9+offset, 15, 3, mint)
-    fill(x, 10+offset, 15, 1, deep)
-    put(x+1, 10+offset, "ID", white)
-    fill(x-2, 14, 19, 1, raised)
-    center(L, 16, width, s.drive and "Insert your ID card" or "Connect a disk drive", white)
-    footer(s, s.online and "Check your balance or send money" or "Modem offline")
+    card(s, "PLAYER BANKING", s.visitor and "Welcome, "..s.visitor.name.."!" or "Welcome")
+    center(L, 9, width, s.drive and "Insert your ID card" or "Connect a disk drive", white)
+    center(L, 10, width, s.eligible and s.starter and ("New card  /  "..money(s.starter).." included")
+        or "Check your balance or send money", dim)
+    if s.eligible and not s.claim and s.online then
+        button("getDisk",L,12,width,3,"Get Floppy Disk",mint,ink)
+    else
+        fill(L,12,width,3,surface)
+        local label = s.claim and "Please wait..." or s.resume and "Finish setup"
+            or s.eligible==false and "Disk already issued" or "Get Floppy Disk"
+        center(L,13,width,label,dim)
+    end
+    center(L,16,width,fit(s.diskHint or "",width),s.eligible and aqua or amber)
+    footer(s, s.online and "CASINO BANK   /   SELF SERVICE" or "Modem offline")
+end
+
+local function playerIssued(s)
+    header(s)
+    card(s, "FLOPPY DISK ISSUED", money(s.balance).."  /  #"..s.id, nil, s.visitor.name)
+    center(L,8,width,s.ejected and "Collect your floppy disk" or "Check the drive for your card",aqua)
+    fill(L,9,width,5,surface)
+    center(L,10,width,"Don't lose your floppy disk!",amber)
+    center(L,11,width,"If you lose it, ask the Casino Owner",white)
+    center(L,12,width,"for a replacement card.",white)
+    button("done",L,15,width,2,"Done",mint,ink)
+    footer(s,"Reinsert the disk and sign in with PIN")
 end
 
 local function playerAccount(s)
     header(s)
     card(s, "CARD  #"..s.id, money(s.balance), "Balance", s.name or "Unnamed")
     button("transfer", L, 9, width, 3, "Transfer money  >", mint, ink)
-    pair(13, 3, {"refresh","Refresh balance",surface,aqua},{"logout","End & eject",wine,rose})
+    pair(13, 3, {"refresh","Refresh balance",surface,aqua},{"logout","Sign out",wine,rose})
     footer(s, "Auto sign-out after 60 seconds idle")
 end
 
 local function playerInput(s)
-    local pin = s.page == "playerPin"
+    local setup = s.page == "playerSetup"
+    local pin = s.page == "playerPin" or setup
     local amount = s.page == "playerAmount"
     header(s)
-    card(s, "CARD  #"..s.id, pin and "Enter your 5-digit PIN" or money(s.balance),
-        nil, not pin and (s.name or "Unnamed") or nil)
+    if setup then
+        card(s,"NEW CARD  #"..s.id,s.first and "Confirm your PIN" or "Choose a 5-digit PIN",
+            money(s.starter),s.visitor.name)
+    else
+        card(s, "CARD  #"..s.id, pin and "Enter your 5-digit PIN" or money(s.balance),
+            nil, not pin and (s.name or "Unnamed") or nil)
+    end
     local prompt = pin and "PIN" or amount and "Amount" or "To ID"
     put(L, 8, prompt, white)
     field(L+8, 8, width-8, s.input, pin and "_ _ _ _ _" or amount and "$0.00" or "Recipient card ID", pin)
@@ -532,14 +645,20 @@ local function playerInput(s)
         local w = math.floor((col+1)*(width+1)/3)-x-1
         button(label, L+x, 10+math.floor((i-1)/3), w, 1, label, i%2==0 and raised or surface, aqua)
     end
-    pair(15, 3, {"cancel",pin and "Eject" or "Back"}, {"submit",pin and "Sign in" or amount and "Review" or "Next",mint,ink})
-    footer(s, pin and "Your PIN stays hidden" or amount and "Sending to card #"..s.target or "Enter the recipient's card ID")
+    local action = setup and (s.first and "Activate & eject" or "Next")
+        or pin and "Sign in" or amount and "Review" or "Next"
+    pair(15, 3, {"cancel",setup and "Pause & eject" or pin and "Cancel" or "Back"}, {"submit",action,mint,ink})
+    footer(s, setup and "Leave the disk in until setup finishes"
+        or pin and "Collect your disk and enter your PIN"
+        or amount and "Sending to card #"..s.target or "Enter the recipient's card ID")
 end
 
 local function playerWait(s)
     header(s)
-    center(L, 8, width, "Waiting for the bank"..("."):rep(1+s.tick%3), mint)
-    footer(s, "Keep your card in the drive")
+    local text = s.setup and (s.claim and s.claim.op=="activate" and "Activating your card" or "Preparing your card")
+        or "Waiting for the bank"
+    center(L, 8, width, text..("."):rep(1+s.tick%3), mint)
+    footer(s, s.setup and "Keep your card in the drive" or "Your PIN stays hidden")
 end
 
 local function logView(s)
@@ -577,8 +696,8 @@ local function maintenance(s)
 end
 
 local screens = {login=login, home=home, wait=waiting, list=list, detail=detail,
-    playerIdle=playerIdle, playerAccount=playerAccount, playerPin=playerInput,
-    playerTarget=playerInput, playerAmount=playerInput, playerWait=playerWait,
+    playerIdle=playerIdle, playerIssued=playerIssued, playerAccount=playerAccount, playerPin=playerInput,
+    playerSetup=playerInput, playerTarget=playerInput, playerAmount=playerInput, playerWait=playerWait,
     confirm=confirm, log=logView, cre=form, pin=form, tra=form, delete=form, rename=form,
     maintenance=maintenance}
 
@@ -616,16 +735,382 @@ return function(s)
     return buttons
 end
 ]====],
+    ["floppy.lua"] = [====[
+-- Casino Bank | Optional first-card dispenser for the player terminal.
+-- The local hardware handles items. The bank coordinates one claim per player.
+local function safe(fn, ...)
+    if not fn then return nil end
+    local ok, value = pcall(fn, ...)
+    if ok then return value end
+end
+
+local function validName(name)
+    return type(name)=="string" and #name<=16 and name:match("^[%w_]+$")
+end
+
+-- Plethora also sees items, pets and mobs. Older versions omit the entity
+-- type, so verify their UUID through the player-only name lookup.
+local function sensePlayers(sensor, range)
+    local entities = safe(sensor.sense)
+    if type(entities)~="table" then return nil, "Check the Entity Sensor" end
+    local person
+    for _, e in pairs(entities) do
+        if type(e)=="table" and validName(e.name) and type(e.id)=="string" and
+            type(e.x)=="number" and type(e.y)=="number" and type(e.z)=="number" and
+            e.x*e.x + e.y*e.y + e.z*e.z <= range*range then
+            local kind = e.key or e.type
+            local player = kind=="minecraft:player" or kind=="Player" or kind=="player"
+            if not player and (type(kind)~="string" or not kind:find(":",1,true)) then
+                local meta = safe(sensor.getMetaByName, e.name)
+                player = type(meta)=="table" and (meta.id or meta.uuid)==e.id
+            end
+            if player then
+                if person then return nil, "One player at a time, please" end
+                person = {name=e.name, uuid=e.id}
+            end
+        end
+    end
+    if person then return person end
+    return nil, "Stand near the terminal for a free disk"
+end
+
+local function visitor(range)
+    local detector = safe(peripheral.find, "playerDetector")
+    if not detector then
+        for _, name in ipairs(safe(peripheral.getNames) or {}) do
+            local sensor = safe(peripheral.wrap,name)
+            if sensor and sensor.sense then return sensePlayers(sensor, range) end
+        end
+        return nil, "Connect a Manipulator + Entity Sensor"
+    end
+    local names = safe(detector.getPlayersInRange, range)
+    if type(names) ~= "table" then return nil, "Check the Player Detector" end
+    if #names == 0 then return nil, "Stand near the terminal for a free disk" end
+    if #names ~= 1 then return nil, "One player at a time, please" end
+    local name = names[1]
+    if not validName(name) then
+        return nil, "Player name unavailable"
+    end
+    local info = safe(detector.getPlayerPos or detector.getPlayer, name)
+    local id = type(info) == "table" and info.uuid or nil
+    return {name=name, uuid=id}
+end
+
+local function same(a, b)
+    return a and b and a.name == b.name and a.uuid == b.uuid
+end
+
+local sides = {left=true,right=true,top=true,bottom=true,front=true,back=true}
+local function output(reader, config)
+    if config.outputDrive then return config.outputDrive end
+    if not sides[reader] then return reader end
+    -- A directly attached reader may also have an inventory address on the cable.
+    local remote
+    for _, name in ipairs(safe(peripheral.getNames) or {}) do
+        if not sides[name] and peripheral.getType(name) == "drive" then
+            if remote then return nil, "Set outputDrive in startup.lua" end
+            remote = name
+        end
+    end
+    return remote or reader
+end
+
+local function isFloppy(item)
+    return type(item) == "table" and item.name == "computercraft:disk" and
+        type(item.count) == "number" and item.count > 0
+end
+
+-- CC:Tweaked 1.20.x exposes an opaque NBT fingerprint. These are the
+-- factory Color-only tags for the 16 standard dyes (including default blue).
+-- A DiskId, label, or any extra tag changes the fingerprint.
+local blankColours = {
+    ["164a0e69223ea0895327ee480f324764"]=true, -- 111111
+    ["8f03cf44cdfdb5237ab0d6d217cefe1c"]=true, -- cc4c4c
+    ["7c6f18cd14c7caf1a7d612798e79bc31"]=true, -- 57A64E
+    ["88b5691f0152886fd8cdb9a467c91bc6"]=true, -- 7f664c
+    ["a173fab385adf67a4a1d4bb333d028e3"]=true, -- 3366cc
+    ["6d6d33e7a328c00722fceaf04f12a354"]=true, -- b266e5
+    ["ac04d99d3943c93d8f45aaf79b855098"]=true, -- 4c99b2
+    ["eb6d00f7b4de2fb69c76d535734deba6"]=true, -- 999999
+    ["969c9644f97657f243626eeae1b1ce8e"]=true, -- 4c4c4c
+    ["e5406d61b7a0bebe5963c089b034ee21"]=true, -- f2b2cc
+    ["0e617ecf6b31f409c79ebde0a7d0654c"]=true, -- 7fcc19
+    ["7f2e62b3f2901a1382d89e3f4faf8a01"]=true, -- dede6c
+    ["d170a7ec9c996d3533718fe2463e9957"]=true, -- 99b2f2
+    ["17816fdc60581e1d177e4f6d22a513e2"]=true, -- e57fd8
+    ["3db0d9762838bf56b00f7afe205dae3e"]=true, -- f2b233
+    ["9154bed8ac3284522cd8aa595b4cab20"]=true, -- f0f0f0
+}
+
+local function blank(chest, slot, item, config)
+    if not isFloppy(item) then return false end
+    local detail = item
+    if chest.getItemDetail then detail = safe(chest.getItemDetail, slot) end
+    if not isFloppy(detail) then return false end
+    for _, data in ipairs({item,detail}) do
+        if data.diskID or data.diskId or data.DiskId or data.label or data.components then return false end
+        local tag = data.nbt
+        if tag and not blankColours[tag] and tag ~= config.blankNbt then return false end
+    end
+    return true
+end
+
+local function stock(config)
+    local wired, adjacent = {}, {}
+    for _, name in ipairs(safe(peripheral.getNames) or {}) do
+        local kind = peripheral.getType(name) or ""
+        if name == config.stockChest or (not config.stockChest and
+            (kind:lower():find("chest",1,true) or name:lower():find("chest",1,true))) then
+            local chest = safe(peripheral.wrap,name)
+            if chest and chest.list and chest.pushItems then
+                local list = sides[name] and adjacent or wired
+                list[#list+1] = chest
+            end
+        end
+    end
+    local choices = #wired > 0 and wired or adjacent
+    if #choices == 0 then return nil, "Connect a supply chest" end
+    local result
+    for _, chest in ipairs(choices) do
+        local items = safe(chest.list)
+        if not items then return nil, "Check the chest connection" end
+        for slot, item in pairs(items) do
+            if blank(chest,slot,item,config) then
+                if result then return nil, "Set stockChest in startup.lua" end
+                result = {chest=chest, slot=slot}
+                break
+            end
+        end
+    end
+    if not result then return nil, "Out of disks. Load unused blanks." end
+    return result
+end
+
+local function ready(config, reader)
+    local drive, err = output(reader, config)
+    if not drive then return nil, err end
+    if peripheral.getType(drive) ~= "drive" then return nil, "Connect the disk drive" end
+    if safe(disk.isPresent, drive) ~= false then return nil, "Empty the disk drive first" end
+    local supply, problem = stock(config)
+    if not supply then return nil, problem end
+    supply.drive = drive
+    return supply
+end
+
+local function emptyDisk(drive)
+    local path = safe(disk.getMountPath,drive)
+    if not path then return nil end
+    local contents = safe(fs.list,path)
+    local ok, label = pcall(disk.getLabel,drive)
+    return ok and (label==nil or label=="") and type(contents)=="table" and next(contents)==nil
+end
+
+return function(config, send, now, page)
+    local service, seq = {}, 0
+    local function transmit(person, op, ticket, card, pin)
+        seq = seq+1
+        local request = "disk-"..tostring(now()).."-"..seq
+        local sent = send({action="floppy", op=op, version=2, player=person.name, uuid=person.uuid,
+            request=request, ticket=ticket, card=card, pin=pin})
+        return sent and request or nil
+    end
+
+    function service.cancel(s)
+        local p = s.claim
+        s.claim = nil
+        if p and p.op=="reserve" then transmit(p.person, "release", p.id) end
+        -- A moved disk never frees up a second item. A bound disk can resume.
+        if s.setup and s.id and safe(disk.getID,s.output)==s.id then
+            safe(disk.eject,s.output)
+        end
+    end
+
+    local function ask(s, op, pin)
+        local id = transmit(s.visitor, op, s.ticket, s.id, pin)
+        if id then
+            s.claim = {id=id, person=s.visitor, op=op, deadline=now()+6000}
+            s.diskHint = op=="status" and "Checking eligibility..." or "Preparing your disk..."
+        else
+            s.diskHint, s.retryAt = "Bank unavailable", now()+5000
+            if s.setup then return s.diskHint end
+        end
+    end
+
+    local function checkSetup(s)
+        if not same(s.visitor,visitor(config.radius)) then return "Stand here alone to set your PIN" end
+        if safe(disk.getID,s.output)~=s.id or not emptyDisk(s.output) then
+            return "Card changed. Ask the Casino Owner."
+        end
+    end
+
+    function service.resume(s, reader)
+        if not s.resume or s.resume~=s.id or not same(s.visitor,visitor(config.radius)) then return false end
+        local drive = output(reader,config)
+        if not drive or safe(disk.getID,drive)~=s.id or not emptyDisk(drive) then return false end
+        s.output,s.setup,s.last = drive,true,now()
+        page("playerSetup")
+        return true
+    end
+
+    function service.activate(s, pin)
+        local problem = checkSetup(s)
+        if problem then return problem end
+        s.first=nil
+        page("playerWait")
+        return ask(s,"activate",pin)
+    end
+
+    -- After automatic ejection the drive can no longer signal that the
+    -- customer has left. Use the sensor when a single visitor is known.
+    function service.observeLogin(s)
+        s.customer=visitor(config.radius)
+        s.scanAt=now()+800
+    end
+
+    function service.poll(s)
+        if s.token and s.customer and now()>=s.scanAt then
+            s.scanAt=now()+800
+            if not same(s.customer,visitor(config.radius)) then return "Signed out for privacy" end
+        end
+        if not s.setup and s.page~="playerIdle" then return end
+        if s.claim and now() >= s.claim.deadline then
+            if s.setup then return "No reply. Check with the Casino Owner." end
+            service.cancel(s)
+            s.diskHint,s.retryAt = "No reply. Check the bank update.",now()+6000
+            s.eligible = nil
+        end
+        if s.setup then
+            if not s.id then
+                local id = safe(disk.getID,s.output)
+                if type(id)=="number" and id>=0 and safe(disk.getMountPath,s.output) then
+                    s.id = id
+                    local problem = checkSetup(s)
+                    if problem then return problem end
+                    return ask(s,"bind")
+                end
+                if now()>=s.mountDeadline then return "Drive error. Ask the Casino Owner." end
+            elseif safe(disk.getID,s.output)~=s.id then
+                return "Card removed. Setup paused."
+            elseif now()>=s.scanAt then
+                s.scanAt=now()+800
+                if not same(s.visitor,visitor(config.radius)) then return "Player changed. Setup paused." end
+            end
+            return
+        end
+        if s.scanAt and now()<s.scanAt then return end
+        s.scanAt = now()+800
+        local person, hint = visitor(config.radius)
+        if not person and not s.visitor then s.diskHint=hint return end
+        if not same(person,s.visitor) then
+            service.cancel(s)
+            s.visitor, s.eligible, s.retryAt, s.message = person,nil,nil,nil
+            s.diskHint, s.resume, s.ticket, s.starter = hint,nil,nil,nil
+        end
+        if not person then return end
+        if not s.online then s.diskHint = "Modem offline" return end
+        if s.eligible==nil and not s.claim and (not s.retryAt or now()>=s.retryAt) then
+            ask(s, "status")
+        end
+    end
+
+    function service.start(s, reader)
+        if s.page~="playerIdle" or not s.eligible or s.claim then return end
+        if not same(visitor(config.radius),s.visitor) then
+            s.eligible,s.scanAt = nil,nil
+            service.poll(s)
+            return
+        end
+        local supply, problem = ready(config, reader)
+        if not supply then s.diskHint=problem return end
+        ask(s,"reserve")
+    end
+
+    local function loadDisk(s, p, reader)
+        -- Check both the visitor and the actual stock slot after the round trip.
+        local supply, problem = ready(config, reader)
+        if not same(visitor(config.radius), p.person) then
+            supply, problem = nil,"Player changed. Try again."
+        end
+        local moved = 0
+        if supply then
+            local items = safe(supply.chest.list)
+            if items and blank(supply.chest,supply.slot,items[supply.slot],config)
+                and safe(disk.isPresent,supply.drive)==false then
+                local ok, count = pcall(supply.chest.pushItems, supply.drive, supply.slot, 1, 1)
+                if ok then moved=count
+                else
+                    -- Losing the connection mid-transfer makes delivery uncertain.
+                    local after=safe(supply.chest.list)
+                    local item=after and after[supply.slot]
+                    if not isFloppy(item) or item.count~=items[supply.slot].count then moved=nil end
+                end
+            end
+        end
+        if moved==0 then
+            transmit(p.person, "release", p.id)
+            s.diskHint=problem or "Check chest and drive wiring"
+            s.eligible=true
+            return
+        end
+        s.eligible=false
+        if moved~=1 then
+            s.diskHint="Check delivery with the Casino Owner"
+            return
+        end
+        s.setup,s.ticket,s.output = true,p.id,supply.drive
+        s.last,s.mountDeadline = now(),now()+6000
+        page("playerWait")
+        return service.poll(s)
+    end
+
+    function service.response(s, msg, reader)
+        local p = s.claim
+        if not p or type(msg)~="table" or msg.request~=p.id then return end
+        s.claim = nil
+        if msg.error or not msg.status then
+            if s.setup then return msg.error or "Check with the Casino Owner" end
+            s.eligible, s.retryAt = nil, now()+6000
+            s.diskHint = msg.error or "Update the bank computer"
+        elseif p.op=="status" and msg.status=="available" and type(msg.starter)=="number" then
+            s.eligible,s.starter = true,msg.starter
+            s.diskHint="One free floppy disk per player"
+        elseif msg.status=="claimed" then
+            s.eligible=false
+            s.resume,s.ticket,s.starter=msg.resume,msg.ticket,msg.starter
+            s.diskHint=s.resume and "Reinsert your new disk to set the PIN" or "Already claimed. Ask the Casino Owner."
+        elseif p.op=="reserve" and msg.status=="reserved" then
+            return loadDisk(s,p,reader)
+        elseif p.op=="bind" and msg.status=="bound" then
+            local problem=checkSetup(s)
+            if problem then return problem end
+            s.last=now()
+            page("playerSetup")
+        elseif p.op=="activate" and msg.status=="issued" and msg.card==s.id and msg.balance==s.starter then
+            if safe(disk.getID,s.output)==s.id then
+                safe(disk.setLabel,s.output,s.visitor.name)
+                s.ejected=pcall(disk.eject,s.output)
+            end
+            s.setup,s.ticket,s.resume,s.first=nil,nil,nil,nil
+            s.issuedAt,s.balance=now(),msg.balance
+            page("playerIssued")
+        else
+            if s.setup then return "Check with the Casino Owner" end
+            s.eligible,s.diskHint=false,"Update the bank computer"
+        end
+    end
+    return service
+end
+]====],
 }
 local function install(...)
 -- CC:Tweaked. Run with Pastebin, via bank-downloader.lua, or as a bundled release.
 local source, target = ...
 local files = {
-    {"bankAPI.lua", "function adminRename"},
-    {"bankUI.lua", "Search ID or name"},
+    {"bankAPI.lua", "local starterBalance"},
+    {"bankUI.lua", "playerSetup"},
     {"sha256.lua", "pbkdf2 = pbkdf2"},
     {"control.lua", "local function beginRename"},
-    {"startup.lua", "bankAPI.broadcastAccounts"},
+    {"startup.lua", "Enable this terminal at the bank"},
 }
 local bankID
 local function chooseBank()
@@ -637,8 +1122,10 @@ local function chooseBank()
 end
 local function choosePlayer()
     chooseBank()
-    files = {{"bankUI.lua","local function playerAccount"},
-        {"player.lua","casino_player_v1","/startup.lua"}}
+    print("Player terminal ID  #"..os.getComputerID())
+    files = {{"bankUI.lua","playerSetup"},
+        {"floppy.lua","function service.activate"},
+        {"player.lua","playerSetup","/startup.lua"}}
 end
 local function chooseLeaderboard()
     write("Install as startup.lua? (y/n) > ")
@@ -678,16 +1165,34 @@ elseif type(source) ~= "function" then
     end
 end
 
+local terminalList
+if files[1][1]=="bankAPI.lua" then
+    print("Allow player terminals to issue $10,000 cards.")
+    print("Enter terminal IDs separated by spaces.")
+    write("Player IDs [Enter to disable issuance] > ")
+    local ids = {}
+    for id in read():gmatch("%S+") do
+        assert(id:match("^%d+$") and tonumber(id)<=2147483647, "Invalid terminal ID")
+        ids[#ids+1] = "["..tonumber(id).."]=true"
+    end
+    if #ids>0 then terminalList = "{"..table.concat(ids,",").."}" end
+end
+
 -- Validate everything before changing installed files. Only replace programs.
 for _, file in ipairs(files) do
     local name, marker = file[1], file[2]
     file.path = file[3] or "/"..name
     file.data = source(name)
     assert(file.data and file.data:find(marker, 1, true), "Wrong file - "..name)
-    if bankID and name ~= "bankUI.lua" then
+    if bankID and (name == "player.lua" or name == "leaderboard.lua") then
         local count
         file.data, count = file.data:gsub("bankServer%s*=%s*%d+", "bankServer = "..bankID, 1)
         assert(count==1, "Could not set the bank ID")
+    end
+    if terminalList and name=="startup.lua" then
+        local count
+        file.data, count = file.data:gsub("playerComputers = nil", "playerComputers = "..terminalList, 1)
+        assert(count==1, "Could not set the player terminal IDs")
     end
     assert(load(file.data, "@"..name, "t", {}))
     assert(not fs.isDir(file.path) and not fs.isReadOnly(file.path), "Cannot write to "..file.path)

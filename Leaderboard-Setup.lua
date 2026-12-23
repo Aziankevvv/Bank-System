@@ -200,11 +200,11 @@ local function install(...)
 -- CC:Tweaked. Run with Pastebin, via bank-downloader.lua, or as a bundled release.
 local source, target = ...
 local files = {
-    {"bankAPI.lua", "function adminRename"},
-    {"bankUI.lua", "Search ID or name"},
+    {"bankAPI.lua", "local starterBalance"},
+    {"bankUI.lua", "playerSetup"},
     {"sha256.lua", "pbkdf2 = pbkdf2"},
     {"control.lua", "local function beginRename"},
-    {"startup.lua", "bankAPI.broadcastAccounts"},
+    {"startup.lua", "Enable this terminal at the bank"},
 }
 local bankID
 local function chooseBank()
@@ -216,8 +216,10 @@ local function chooseBank()
 end
 local function choosePlayer()
     chooseBank()
-    files = {{"bankUI.lua","local function playerAccount"},
-        {"player.lua","casino_player_v1","/startup.lua"}}
+    print("Player terminal ID  #"..os.getComputerID())
+    files = {{"bankUI.lua","playerSetup"},
+        {"floppy.lua","function service.activate"},
+        {"player.lua","playerSetup","/startup.lua"}}
 end
 local function chooseLeaderboard()
     write("Install as startup.lua? (y/n) > ")
@@ -257,16 +259,34 @@ elseif type(source) ~= "function" then
     end
 end
 
+local terminalList
+if files[1][1]=="bankAPI.lua" then
+    print("Allow player terminals to issue $10,000 cards.")
+    print("Enter terminal IDs separated by spaces.")
+    write("Player IDs [Enter to disable issuance] > ")
+    local ids = {}
+    for id in read():gmatch("%S+") do
+        assert(id:match("^%d+$") and tonumber(id)<=2147483647, "Invalid terminal ID")
+        ids[#ids+1] = "["..tonumber(id).."]=true"
+    end
+    if #ids>0 then terminalList = "{"..table.concat(ids,",").."}" end
+end
+
 -- Validate everything before changing installed files. Only replace programs.
 for _, file in ipairs(files) do
     local name, marker = file[1], file[2]
     file.path = file[3] or "/"..name
     file.data = source(name)
     assert(file.data and file.data:find(marker, 1, true), "Wrong file - "..name)
-    if bankID and name ~= "bankUI.lua" then
+    if bankID and (name == "player.lua" or name == "leaderboard.lua") then
         local count
         file.data, count = file.data:gsub("bankServer%s*=%s*%d+", "bankServer = "..bankID, 1)
         assert(count==1, "Could not set the bank ID")
+    end
+    if terminalList and name=="startup.lua" then
+        local count
+        file.data, count = file.data:gsub("playerComputers = nil", "playerComputers = "..terminalList, 1)
+        assert(count==1, "Could not set the player terminal IDs")
     end
     assert(load(file.data, "@"..name, "t", {}))
     assert(not fs.isDir(file.path) and not fs.isReadOnly(file.path), "Cannot write to "..file.path)

@@ -8,10 +8,12 @@ local config = {
     expenseAccount = false,
     -- Optional: only accept these ATM and game computer IDs, e.g. {[12]=true,[14]=true}
     trustedComputers = nil,
-    allowATMCreation = true, -- Set false to issue accounts exclusively at this console.
+    -- Only listed terminals can issue funded cards. They cannot use the ATM API.
+    playerComputers = nil,
+    allowATMCreation = true, -- Set false to disable account creation through legacy ATMs.
 }
 
-assert(os.loadAPI("/bankAPI.lua"), "bankAPI.lua fehlt")
+assert(os.loadAPI("/bankAPI.lua"), "Missing bankAPI.lua")
 bankAPI.init()
 
 -- Only preselected fields are logged. Never serialize requests, PINs or passwords.
@@ -82,11 +84,11 @@ local function showTotals(total, count, stored, coins)
     m.setBackgroundColor(colors.black)
     m.clear()
     row(1, " CASINO BANK", colors.black, colors.lime)
-    row(2, (" Bestand  $%.2f"):format(stored), colors.lightBlue)
-    row(3, (" Karten   $%.2f"):format(total))
-    row(4, (config.expenseAccount and " Gewinn   $%.2f" or " Differenz $%.2f"):format(stored-total),
+    row(2, (" Reserve  $%.2f"):format(stored), colors.lightBlue)
+    row(3, (" Cards    $%.2f"):format(total))
+    row(4, (config.expenseAccount and " Profit   $%.2f" or " Net      $%.2f"):format(stored-total),
         stored >= total and colors.lime or colors.red)
-    row(6, " INVENTAR  /  "..count.." KARTEN", colors.white, colors.gray)
+    row(6, " INVENTORY  /  "..count.." CARDS", colors.white, colors.gray)
     local y = 7
     for name, quantity in pairs(coins) do
         row(y, " "..quantity.." x "..name)
@@ -118,6 +120,7 @@ end
 
 local function serveBank(sender, msg)
     if type(msg) ~= "table" or not coinIndex[msg[1]] or not validNumber(sender) or sender % 1 ~= 0 then return end
+    if config.playerComputers and config.playerComputers[sender] then return end
     if config.trustedComputers and not config.trustedComputers[sender] then return end
     local op, i = msg[1], coinIndex[msg[1]]
     local ok, success, result = pcall(dispatch, msg)
@@ -137,6 +140,91 @@ local function serveBank(sender, msg)
     end
     log(entry)
     if success and op ~= "bal" then os.queueEvent("bank_changed") end
+end
+
+-- Player terminals never receive account files, PINs, admin permissions or
+-- another player's balance. Each transfer consumes one server-side preview.
+local playerProtocol = "casino_player_v1"
+local sessions, retryAfter = {}, {}
+local function servePlayer(sender, msg)
+    if not validNumber(sender) or type(msg) ~= "table" or type(msg.request) ~= "string"
+        or #msg.request > 64 then return end
+    local allowed = config.playerComputers or config.trustedComputers
+    local function reply(data)
+        data.request = msg.request
+        rednet.send(sender, data, playerProtocol)
+    end
+    if allowed and not allowed[sender] then return reply({error="Terminal not authorized"}) end
+    if msg.action == "floppy" then
+        if not config.playerComputers then return reply({error="Enable this terminal at the bank"}) end
+        local ok, result = pcall(bankAPI.diskClaim, sender, msg)
+        reply(ok and result or {error="Check bank storage"})
+        if ok and result.status=="issued" then
+            log({type="cre",account=result.card,atmId=sender,amount=result.balance,result=true})
+            os.queueEvent("bank_changed")
+            pcall(refreshMonitor)
+        end
+        return
+    end
+    local now = os.epoch("utc")
+    local session = sessions[sender]
+    if msg.action == "login" then
+        sessions[sender] = nil
+        if (retryAfter[sender] or 0) > now then return reply({error="Wait before trying again"}) end
+        if not validNumber(msg.card) or type(msg.pin) ~= "string" or not msg.pin:match("^%d%d%d%d%d$") then
+            return reply({error="Invalid card or PIN"})
+        end
+        session = {card=msg.card, pin=msg.pin, token=tostring(now).."-"..math.random(1000000000)}
+    elseif not session or session.token ~= msg.token or session.expires <= now then
+        return reply({error="Session expired", locked=true})
+    elseif msg.action == "logout" then
+        sessions[sender] = nil
+        return
+    elseif msg.action ~= "refresh" and msg.action ~= "review" and msg.action ~= "send" then
+        return reply({error="Action unavailable"})
+    end
+    local valid, balance = bankAPI.balance(session.card, sender, session.pin)
+    if not valid then
+        sessions[sender], retryAfter[sender] = nil, now+2000
+        return reply({error="Invalid card or PIN",locked=true})
+    end
+    balance = tonumber(balance)
+    session.expires = now+90000
+    sessions[sender] = session
+    local result = {balance=balance, name=bankAPI.adminName(session.card)}
+    if msg.action == "login" then
+        result.token = session.token
+    elseif msg.action == "review" then
+        session.pending = nil
+        local amount, target = msg.amount, msg.target
+        if not validNumber(amount) or amount <= 0 or amount >= 1e12 or
+            amount ~= math.floor(amount*100+0.5)/100 then return reply({error="Invalid amount"}) end
+        if not validNumber(target) or not bankAPI.isAccount(target) then
+            return reply({error="Recipient not found"})
+        end
+        if target == session.card then return reply({error="Choose another card"}) end
+        if amount > balance then return reply({error="Insufficient funds",balance=balance}) end
+        result.targetName = bankAPI.adminName(target)
+        session.pending = {request=msg.request, balance=balance, amount=amount,
+            target=target, name=result.targetName}
+    elseif msg.action == "send" then
+        local p = session.pending
+        session.pending = nil
+        if not p or msg.review ~= p.request or p.balance ~= balance or
+            p.name ~= bankAPI.adminName(p.target) then
+            return reply({error="Review the transfer again",balance=balance})
+        end
+        local ok, value = bankAPI.transfer(session.card, p.target, p.amount, sender, session.pin)
+        if not ok then return reply({error="Transfer declined",balance=balance}) end
+        result.balance = value
+        log({type="tra",account=session.card,account2=p.target,amount=p.amount,
+            atmId=sender,result=true,response=value})
+        os.queueEvent("bank_changed")
+        pcall(refreshMonitor)
+    else
+        session.pending = nil
+    end
+    reply(result)
 end
 
 local function connect()
@@ -165,7 +253,12 @@ while true do
     if event == "rednet_message" and c == "banking" then
         local ok = pcall(serveBank, a, b)
         if not ok then console("bank_error") end
+    elseif event == "rednet_message" and c == playerProtocol then
+        if not pcall(servePlayer, a, b) then console("bank_error") end
     elseif event == "timer" and a == broadcast then
+        local now = os.epoch("utc")
+        for id, s in pairs(sessions) do if s.expires <= now then sessions[id] = nil end end
+        for id, t in pairs(retryAfter) do if t <= now then retryAfter[id] = nil end end
         if config.online then pcall(broadcastAccountChanges) end
         broadcast = os.startTimer(3)
     else
@@ -183,7 +276,7 @@ while true do
             term.setTextColor(colors.white)
             term.clear()
             term.setCursorPos(1, 1)
-            print("Bank gestoppt. Neustart mit reboot.")
+            print("Bank stopped. Run reboot to restart.")
             return
         end
     end

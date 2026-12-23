@@ -60,17 +60,17 @@ local function history()
 end
 
 local messages = {
-    ["Account not found"]="Konto nicht gefunden",
-    ["Invalid account data"]="Kontodatei pr\252fen",
-    ["Already an account"]="Konto existiert bereits",
-    ["Invalid PIN"]="PIN muss 5 Ziffern haben",
-    ["Invalid amount"]="Betrag pr\252fen",
-    ["Invalid card ID"]="Ung\252ltige Karten-ID",
-    ["Invalid name"]="Name mit 1 bis 32 Zeichen eingeben",
-    ["Balance to low"]="Guthaben reicht nicht",
-    ["Balance limit"]="Guthaben zu hoch",
-    ["Same account"]="Anderes Zielkonto w\228hlen",
-    ["Balance changed"]="Saldo ge\228ndert. Bitte erneut pr\252fen.",
+    ["Account not found"]="Account not found",
+    ["Invalid account data"]="Check the account file",
+    ["Already an account"]="Account already exists",
+    ["Invalid PIN"]="PIN must be 5 digits",
+    ["Invalid amount"]="Check the amount",
+    ["Invalid card ID"]="Invalid card ID",
+    ["Invalid name"]="Enter a name with 1 to 32 characters",
+    ["Balance to low"]="Insufficient funds",
+    ["Balance limit"]="Balance limit exceeded",
+    ["Same account"]="Select another recipient",
+    ["Balance changed"]="Balance changed. Review it again.",
 }
 
 return function(config, audit)
@@ -173,7 +173,7 @@ return function(config, audit)
             s.create = create
             page("wait")
             if s.drive and disk.isPresent(drive) then
-                fail("Bitte eine Diskette einlegen")
+                fail("Insert a floppy disk")
             end
             return
         end
@@ -185,8 +185,8 @@ return function(config, audit)
             if label then bankAPI.adminRename(s.id, label) end
             detail()
             if stored and not syncLabel(s.id, stored) then
-                fail("Diskettenname konnte nicht gesetzt werden")
-            elseif create then notice("Konto existiert bereits") end
+                fail("Could not set the disk label")
+            elseif create then notice("Account already exists") end
         elseif reason == "Account not found" then
             s.name = label
             page("cre")
@@ -198,7 +198,7 @@ return function(config, audit)
     local function checkCard()
         if not s.physical or diskID() == s.id then return true end
         home()
-        fail("Karte gewechselt. Vorgang abgebrochen.")
+        fail("Card changed. Action canceled.")
         return false
     end
     local function back()
@@ -218,16 +218,16 @@ return function(config, audit)
     end
 
     local function authenticate()
-        if now() < blockedUntil then fail("Kurz warten und erneut versuchen") return end
+        if now() < blockedUntil then fail("Please wait and try again") return end
         local password = s.input
         if s.setup and not s.first then
-            if #password < 8 or not password:find("%S") then fail("Mindestens 8 Zeichen") return end
+            if #password < 8 or not password:find("%S") then fail("Use at least 8 characters") return end
             s.first, s.input, s.message = password, "", nil
             return
         end
         if s.setup and password ~= s.first then
             page("login")
-            fail("Passw\246rter stimmen nicht \252berein")
+            fail("Passwords do not match")
             return
         end
         s.input, s.first, s.progress, s.message = "", nil, 0, nil
@@ -242,7 +242,7 @@ return function(config, audit)
         local ok, result = coroutine.resume(checking)
         if not ok then
             lock()
-            fail("Admin-Datei pr\252fen")
+            fail("Check the admin file")
         elseif coroutine.status(checking) ~= "dead" then
             s.progress = result
             os.queueEvent("bank_auth")
@@ -254,7 +254,7 @@ return function(config, audit)
                 if s.disk then scan(false) end
             else
                 blockedUntil = now() + 2000
-                fail("Passwort falsch")
+                fail("Incorrect password")
             end
         end
     end
@@ -269,7 +269,7 @@ return function(config, audit)
         else
             detail()
         end
-        if ok then notice(label) else fail("Gespeichert, aber Log nicht verf\252gbar") end
+        if ok then notice(label) else fail("Saved. Activity log unavailable.") end
     end
     local function savePin()
         if not s.input:match("^%d%d%d%d%d$") then fail("Invalid PIN") return end
@@ -277,7 +277,7 @@ return function(config, audit)
             s.first, s.input, s.message = s.input, "", nil
         elseif s.first ~= s.input then
             page(s.page)
-            fail("PINs stimmen nicht \252berein")
+            fail("PINs do not match")
         else
             local ok, reason
             if s.page == "cre" then
@@ -287,7 +287,7 @@ return function(config, audit)
             end
             s.first, s.input = nil, ""
             if ok then
-                record(s.page, s.page == "cre" and "Konto angelegt" or "PIN ge\228ndert")
+                record(s.page, s.page == "cre" and "Account created" or "PIN updated")
             else
                 if reason == "Already an account" then detail() end
                 fail(reason)
@@ -295,12 +295,12 @@ return function(config, audit)
         end
     end
     local function amount()
-        local n = tonumber((s.input:gsub(",", ".")))
+        local n = tonumber(s.input)
         if n and n > 0 and n < 1e12 then return n end
     end
     local function prepare(action)
         local n = amount()
-        if not n then fail("Positiven Betrag eingeben") return end
+        if not n then fail("Enter an amount greater than zero") return end
         if action ~= "dep" and n > s.balance then fail("Balance to low") return end
         if action == "dep" and s.balance + n >= 1e12 then fail("Balance limit") return end
         s.original, s.expected, s.action, s.amount = s.input, s.balance, action, n
@@ -314,7 +314,7 @@ return function(config, audit)
                 openList()
                 return
             end
-            if diskID() ~= s.disk then home() fail("Karte erneut einlegen") return end
+            if diskID() ~= s.disk then home() fail("Reinsert the card") return end
             s.id, s.physical = s.disk, true
             s.balance = bankAPI.adminBalance(s.id)
             s.name = bankAPI.adminName(s.id) or diskName(s.id)
@@ -326,8 +326,8 @@ return function(config, audit)
         if not name then fail("Invalid name") return end
         -- An unissued floppy can still be labelled before creating its account.
         if s.balance == nil then
-            if syncLabel(s.id, name) then record("rename", "Karte umbenannt")
-            else fail("Umbenennen fehlgeschlagen") end
+            if syncLabel(s.id, name) then record("rename", "Card renamed")
+            else fail("Could not rename the card") end
             return
         end
         local ok, err = bankAPI.adminRename(s.id, name)
@@ -338,8 +338,8 @@ return function(config, audit)
         if not tostring(s.id):find(s.query, 1, true) and not name:lower():find(s.query:lower(), 1, true) then
             s.query, s.pageNo = "", 1
         end
-        record("rename", synced and "Karte umbenannt" or "Name gespeichert. Karte sp\228ter einlegen.")
-        if present and not synced then fail("Name gespeichert. Diskette pr\252fen.") end
+        record("rename", synced and "Card renamed" or "Name saved. Insert the card to sync.")
+        if present and not synced then fail("Name saved. Check the disk.") end
     end
     local function submit()
         if s.page == "login" then
@@ -357,15 +357,15 @@ return function(config, audit)
         elseif s.page == "confirm" then
             local ok, res = bankAPI.adminBook(s.id, s.expected, s.action, s.amount, s.target)
             if ok then
-                record(s.action, "Buchung gespeichert")
+                record(s.action, "Transaction complete")
             else
                 detail(s.original)
                 fail(res)
             end
         elseif s.page == "delete" then
-            if s.input ~= "DELETE" then fail("Zum L\246schen DELETE eingeben") return end
+            if s.input ~= "DELETE" then fail("Type DELETE to confirm") return end
             local ok, res = bankAPI.removeAccount(s.id, s.balance)
-            if ok then record("delete", "Konto gel\246scht") else detail() fail(res) end
+            if ok then record("delete", "Account deleted") else detail() fail(res) end
         elseif s.page == "rename" then
             rename()
         end
@@ -413,23 +413,23 @@ return function(config, audit)
             local i = tonumber(id:sub(4))
             local n = i == 5 and s.balance or (amount() or 0) + ({10,50,100,500})[i]
             if n >= 1e12 then fail("Balance limit") return end
-            s.input, s.message = string.format("%.2f",n):gsub("%.",","), nil
+            s.input, s.message = string.format("%.2f",n), nil
         end
     end
 
     local function edit(text)
         if s.page == "login" then
-            if #text > 64 or text:find("%c") then fail("Maximal 64 Zeichen") return end
+            if #text > 64 or text:find("%c") then fail("Use up to 64 characters") return end
         elseif s.page == "detail" then
-            text = text:gsub("%.", ",")
-            local whole = text:match("^(%d*),?%d?%d?$")
-            if not whole or #whole > 12 then fail("Betrag mit maximal 2 Dezimalstellen") return end
+            text = text:gsub(",", ".")
+            local whole = text:match("^(%d*)%.?%d?%d?$")
+            if not whole or #whole > 12 then fail("Use up to two decimal places") return end
         elseif s.page == "cre" or s.page == "pin" then
             if #text > 5 or text:find("%D") then fail("Invalid PIN") return end
         elseif s.page == "tra" then
             if #text > 10 or text:find("%D") then fail("Invalid card ID") return end
         elseif s.page == "rename" or s.page == "list" then
-            if #text > 32 or text:find("%c") then fail("Maximal 32 Zeichen") return end
+            if #text > 32 or text:find("%c") then fail("Use up to 32 characters") return end
         elseif s.page == "delete" then
             if #text > 6 then return end
         else
@@ -512,7 +512,7 @@ return function(config, audit)
             lock()
         elseif (s.unlocked or s.first or s.input ~= "") and now()-s.last >= config.idleSeconds*1000 then
             lock()
-            notice("Automatisch gesperrt")
+            notice("Locked due to inactivity")
         elseif event == "timer" and a == timer then
             s.tick = s.tick + 1
             local expired = s.message and now() >= s.untilTime
@@ -527,7 +527,7 @@ return function(config, audit)
         elseif event == "term_resize" then
             if s.page == "list" or s.page == "log" then paginate() end
         elseif event == "bank_error" and s.unlocked then
-            fail("Bankdaten oder Speicherplatz pr\252fen")
+            fail("Check bank data or free space")
         elseif event == "bank_changed" and s.unlocked then
             if s.page == "home" or s.page == "list" then
                 refresh()
@@ -535,20 +535,20 @@ return function(config, audit)
                 detail(s.input)
             elseif s.page == "cre" and bankAPI.isAccount(s.id) then
                 detail()
-                notice("Konto existiert bereits")
+                notice("Account already exists")
             end
         elseif s.unlocked and (event == "disk" or event == "disk_eject"
                 or event == "peripheral" or event == "peripheral_detach") and a == drive then
             updateDrive()
             if s.physical and (event == "disk_eject" or event == "peripheral_detach" or s.disk ~= s.id) then
                 home()
-                if event == "disk" then fail("Karte gewechselt. Vorgang abgebrochen.") end
+                if event == "disk" then fail("Card changed. Action canceled.") end
             elseif event == "disk" and (s.page == "home" or s.page == "wait") then
                 scan(s.page == "wait" and s.create)
             elseif event == "disk" and s.page == "detail" and not s.physical
                 and s.disk == s.id and s.name then
-                if syncLabel(s.id, s.name) then notice("Diskettenname aktualisiert")
-                else fail("Diskette pr\252fen") end
+                if syncLabel(s.id, s.name) then notice("Disk label updated")
+                else fail("Check the disk") end
             end
         elseif not checking and (event == "mouse_click" or event == "mouse_scroll"
                 or event == "char" or event == "paste" or event == "key") then
@@ -568,7 +568,7 @@ return function(config, audit)
         if event == "timer" and a == timer then timer = os.startTimer(0.13) end
         if not ok then
             lock()
-            fail("Bankdaten und Laufwerk pr\252fen")
+            fail("Check bank data and the drive")
         elseif not redraw then
             return
         end

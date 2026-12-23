@@ -11,9 +11,9 @@ local config = {
     expenseAccount = false,
     -- Optional: only accept these ATM and game computer IDs, e.g. {[12]=true,[14]=true}
     trustedComputers = nil,
-    -- Optional dedicated player terminals, e.g. {[25]=true}. These cannot use the ATM API.
+    -- Only listed terminals can issue funded cards. They cannot use the ATM API.
     playerComputers = nil,
-    allowATMCreation = true, -- Set false to issue accounts exclusively at this console.
+    allowATMCreation = true, -- Set false to disable account creation through legacy ATMs.
 }
 
 assert(os.loadAPI("/bankAPI.lua"), "Missing bankAPI.lua")
@@ -158,6 +158,17 @@ local function servePlayer(sender, msg)
         rednet.send(sender, data, playerProtocol)
     end
     if allowed and not allowed[sender] then return reply({error="Terminal not authorized"}) end
+    if msg.action == "floppy" then
+        if not config.playerComputers then return reply({error="Enable this terminal at the bank"}) end
+        local ok, result = pcall(bankAPI.diskClaim, sender, msg)
+        reply(ok and result or {error="Check bank storage"})
+        if ok and result.status=="issued" then
+            log({type="cre",account=result.card,atmId=sender,amount=result.balance,result=true})
+            os.queueEvent("bank_changed")
+            pcall(refreshMonitor)
+        end
+        return
+    end
     local now = os.epoch("utc")
     local session = sessions[sender]
     if msg.action == "login" then
@@ -859,6 +870,7 @@ end
 -- CC:Tweaked | Casino Bank
 -- Keep the two-line account format and the original ATM entry points.
 local lifecyclePath = "/bank_account_lifecycle"
+local claimsPath = "/bank_disk_claims"
 local pending = "/bank_pending"
 local maxCents = 99999999999999
 
@@ -903,12 +915,12 @@ local function recover()
     local entries = assert(textutils.unserialize(readText(pending)), "Invalid bank journal")
     for _, entry in ipairs(entries) do
         local path = entry.path
-        assert(path == lifecyclePath or path:match("^/saves/%d+$"), "Invalid journal path")
+        assert(path == lifecyclePath or path == claimsPath or path:match("^/saves/%d+$"), "Invalid journal path")
         if entry.remove then
             if fs.exists(path) then fs.delete(path) end
         elseif fs.exists(path..".new") then
             if fs.exists(path) then
-                if path == lifecyclePath then
+                if path == lifecyclePath or path == claimsPath then
                     if fs.exists(path..".bak") then fs.delete(path..".bak") end
                     fs.move(path, path..".bak")
                 else
@@ -938,9 +950,34 @@ function init()
     if not fs.exists("/saves") then fs.makeDir("/saves") end
     if not fs.exists("/atms") then fs.makeDir("/atms") end
     recover()
-    if not fs.exists(lifecyclePath) and fs.exists(lifecyclePath..".bak") then
-        fs.move(lifecyclePath..".bak", lifecyclePath)
+    for _, path in ipairs({lifecyclePath, claimsPath}) do
+        if not fs.exists(path) and fs.exists(path..".bak") then fs.move(path..".bak", path) end
     end
+end
+
+local function claimOwner(msg)
+    local name, uuid = msg.player, msg.uuid
+    if type(name) ~= "string" or #name > 16 or not name:match("^[%w_]+$") then
+        return nil, "Player name unavailable"
+    end
+    if uuid ~= nil then
+        if type(uuid) ~= "string" then return nil, "Invalid player ID" end
+        uuid = uuid:lower():gsub("-", "")
+        if #uuid ~= 32 or uuid:find("[^%da-f]") then return nil, "Invalid player ID" end
+    end
+    recover()
+    local claims = {}
+    if fs.exists(claimsPath) then
+        claims = textutils.unserialize(readText(claimsPath))
+        assert(type(claims) == "table", "Invalid disk claim data")
+    end
+    local key = name:lower()
+    if uuid then
+        for id, entry in pairs(claims) do
+            if entry.uuid == uuid then key = id break end
+        end
+    end
+    return claims, key, uuid
 end
 
 function getLifecycle()
@@ -1017,6 +1054,58 @@ end
 
 local function validPin(pin)
     return type(pin) == "string" and pin:match("^%d%d%d%d%d$")
+end
+
+-- Reserve before moving stock. Once bound, only this disk can finish setup.
+-- The account, name and permanent claim share one recoverable commit.
+local starterBalance = 10000
+function diskClaim(sender, msg)
+    local claims, key, uuid = claimOwner(msg)
+    if not claims then return {error=key} end
+    local old, op = claims[key], msg.op
+    local function persist(status)
+        commit({{path=claimsPath,data=textutils.serialize(claims)}})
+        return {status=status}
+    end
+    if op == "status" then
+        if old and not old.issued and old.card and old.terminal == sender and old.uuid == uuid
+            and not fs.exists("/saves/"..old.card) and not getLifecycle()[old.card] then
+            return {status="claimed", starter=starterBalance, resume=tonumber(old.card), ticket=old.ticket}
+        end
+        return {status=old and "claimed" or "available", starter=starterBalance}
+    elseif op == "reserve" then
+        if old then return {status="claimed"} end
+        if msg.version ~= 2 then return {error="Update the player terminal"} end
+        claims[key] = {terminal=sender, uuid=uuid, ticket=msg.request, time=os.epoch("utc")}
+        return persist("reserved")
+    end
+    if not old or old.issued or old.terminal ~= sender or old.uuid ~= uuid or
+        not old.ticket or msg.ticket ~= old.ticket then
+        return {error="Invalid or finished disk request"}
+    end
+    if op == "release" and not old.card then
+        claims[key] = nil
+        return persist("available")
+    end
+    local id = cardID(msg.card)
+    if not id or fs.exists("/saves/"..id) or getLifecycle()[id] then
+        return {error="Card already used or invalid"}
+    end
+    if op == "bind" and not old.card then
+        for _, entry in pairs(claims) do
+            if entry.card == id then return {error="Card already reserved"} end
+        end
+        old.card = id
+        return persist("bound")
+    elseif op == "activate" and old.card == id and validPin(msg.pin) then
+        old.issued, old.ticket = true, nil
+        saveLifecycle({
+            saved({id=id, value=starterBalance*100, pin=msg.pin}),
+            {path=claimsPath, data=textutils.serialize(claims)}
+        }, id, true, msg.player)
+        return {status="issued", card=tonumber(id), balance=starterBalance}
+    end
+    return {error="Invalid disk request or PIN"}
 end
 
 function create(acc, atm, pin, name)
@@ -1274,7 +1363,7 @@ local function header(s, title, back)
         put(L+5, 1, "CASINO BANK", white)
     end
     if s.player then
-        if s.id and s.page ~= "playerAccount" then button("logout", R-9, 1, 10, 1, "Sign out", wine, rose)
+        if s.token and s.page ~= "playerAccount" then button("logout", R-9, 1, 10, 1, "Sign out", wine, rose)
         else right(R, 1, "PLAYER", aqua) end
     elseif s.unlocked then
         button("lock", R-8, 1, 9, 1, "Lock", raised, white)
@@ -1466,31 +1555,54 @@ end
 
 local function playerIdle(s)
     header(s)
-    card(s, "PLAYER BANKING", "Welcome")
-    local offset = math.floor(1.5+1.5*math.sin(s.tick*0.4))
-    local x = math.floor((W-14)/2)
-    fill(x, 9+offset, 15, 3, mint)
-    fill(x, 10+offset, 15, 1, deep)
-    put(x+1, 10+offset, "ID", white)
-    fill(x-2, 14, 19, 1, raised)
-    center(L, 16, width, s.drive and "Insert your ID card" or "Connect a disk drive", white)
-    footer(s, s.online and "Check your balance or send money" or "Modem offline")
+    card(s, "PLAYER BANKING", s.visitor and "Welcome, "..s.visitor.name.."!" or "Welcome")
+    center(L, 9, width, s.drive and "Insert your ID card" or "Connect a disk drive", white)
+    center(L, 10, width, s.eligible and s.starter and ("New card  /  "..money(s.starter).." included")
+        or "Check your balance or send money", dim)
+    if s.eligible and not s.claim and s.online then
+        button("getDisk",L,12,width,3,"Get Floppy Disk",mint,ink)
+    else
+        fill(L,12,width,3,surface)
+        local label = s.claim and "Please wait..." or s.resume and "Finish setup"
+            or s.eligible==false and "Disk already issued" or "Get Floppy Disk"
+        center(L,13,width,label,dim)
+    end
+    center(L,16,width,fit(s.diskHint or "",width),s.eligible and aqua or amber)
+    footer(s, s.online and "CASINO BANK   /   SELF SERVICE" or "Modem offline")
+end
+
+local function playerIssued(s)
+    header(s)
+    card(s, "FLOPPY DISK ISSUED", money(s.balance).."  /  #"..s.id, nil, s.visitor.name)
+    center(L,8,width,s.ejected and "Collect your floppy disk" or "Check the drive for your card",aqua)
+    fill(L,9,width,5,surface)
+    center(L,10,width,"Don't lose your floppy disk!",amber)
+    center(L,11,width,"If you lose it, ask the Casino Owner",white)
+    center(L,12,width,"for a replacement card.",white)
+    button("done",L,15,width,2,"Done",mint,ink)
+    footer(s,"Reinsert the disk and sign in with PIN")
 end
 
 local function playerAccount(s)
     header(s)
     card(s, "CARD  #"..s.id, money(s.balance), "Balance", s.name or "Unnamed")
     button("transfer", L, 9, width, 3, "Transfer money  >", mint, ink)
-    pair(13, 3, {"refresh","Refresh balance",surface,aqua},{"logout","End & eject",wine,rose})
+    pair(13, 3, {"refresh","Refresh balance",surface,aqua},{"logout","Sign out",wine,rose})
     footer(s, "Auto sign-out after 60 seconds idle")
 end
 
 local function playerInput(s)
-    local pin = s.page == "playerPin"
+    local setup = s.page == "playerSetup"
+    local pin = s.page == "playerPin" or setup
     local amount = s.page == "playerAmount"
     header(s)
-    card(s, "CARD  #"..s.id, pin and "Enter your 5-digit PIN" or money(s.balance),
-        nil, not pin and (s.name or "Unnamed") or nil)
+    if setup then
+        card(s,"NEW CARD  #"..s.id,s.first and "Confirm your PIN" or "Choose a 5-digit PIN",
+            money(s.starter),s.visitor.name)
+    else
+        card(s, "CARD  #"..s.id, pin and "Enter your 5-digit PIN" or money(s.balance),
+            nil, not pin and (s.name or "Unnamed") or nil)
+    end
     local prompt = pin and "PIN" or amount and "Amount" or "To ID"
     put(L, 8, prompt, white)
     field(L+8, 8, width-8, s.input, pin and "_ _ _ _ _" or amount and "$0.00" or "Recipient card ID", pin)
@@ -1501,14 +1613,20 @@ local function playerInput(s)
         local w = math.floor((col+1)*(width+1)/3)-x-1
         button(label, L+x, 10+math.floor((i-1)/3), w, 1, label, i%2==0 and raised or surface, aqua)
     end
-    pair(15, 3, {"cancel",pin and "Eject" or "Back"}, {"submit",pin and "Sign in" or amount and "Review" or "Next",mint,ink})
-    footer(s, pin and "Your PIN stays hidden" or amount and "Sending to card #"..s.target or "Enter the recipient's card ID")
+    local action = setup and (s.first and "Activate & eject" or "Next")
+        or pin and "Sign in" or amount and "Review" or "Next"
+    pair(15, 3, {"cancel",setup and "Pause & eject" or pin and "Cancel" or "Back"}, {"submit",action,mint,ink})
+    footer(s, setup and "Leave the disk in until setup finishes"
+        or pin and "Collect your disk and enter your PIN"
+        or amount and "Sending to card #"..s.target or "Enter the recipient's card ID")
 end
 
 local function playerWait(s)
     header(s)
-    center(L, 8, width, "Waiting for the bank"..("."):rep(1+s.tick%3), mint)
-    footer(s, "Keep your card in the drive")
+    local text = s.setup and (s.claim and s.claim.op=="activate" and "Activating your card" or "Preparing your card")
+        or "Waiting for the bank"
+    center(L, 8, width, text..("."):rep(1+s.tick%3), mint)
+    footer(s, s.setup and "Keep your card in the drive" or "Your PIN stays hidden")
 end
 
 local function logView(s)
@@ -1546,8 +1664,8 @@ local function maintenance(s)
 end
 
 local screens = {login=login, home=home, wait=waiting, list=list, detail=detail,
-    playerIdle=playerIdle, playerAccount=playerAccount, playerPin=playerInput,
-    playerTarget=playerInput, playerAmount=playerInput, playerWait=playerWait,
+    playerIdle=playerIdle, playerIssued=playerIssued, playerAccount=playerAccount, playerPin=playerInput,
+    playerSetup=playerInput, playerTarget=playerInput, playerAmount=playerInput, playerWait=playerWait,
     confirm=confirm, log=logView, cre=form, pin=form, tra=form, delete=form, rename=form,
     maintenance=maintenance}
 
@@ -1789,11 +1907,11 @@ local function install(...)
 -- CC:Tweaked. Run with Pastebin, via bank-downloader.lua, or as a bundled release.
 local source, target = ...
 local files = {
-    {"bankAPI.lua", "function adminRename"},
-    {"bankUI.lua", "Search ID or name"},
+    {"bankAPI.lua", "local starterBalance"},
+    {"bankUI.lua", "playerSetup"},
     {"sha256.lua", "pbkdf2 = pbkdf2"},
     {"control.lua", "local function beginRename"},
-    {"startup.lua", "bankAPI.broadcastAccounts"},
+    {"startup.lua", "Enable this terminal at the bank"},
 }
 local bankID
 local function chooseBank()
@@ -1805,8 +1923,10 @@ local function chooseBank()
 end
 local function choosePlayer()
     chooseBank()
-    files = {{"bankUI.lua","local function playerAccount"},
-        {"player.lua","casino_player_v1","/startup.lua"}}
+    print("Player terminal ID  #"..os.getComputerID())
+    files = {{"bankUI.lua","playerSetup"},
+        {"floppy.lua","function service.activate"},
+        {"player.lua","playerSetup","/startup.lua"}}
 end
 local function chooseLeaderboard()
     write("Install as startup.lua? (y/n) > ")
@@ -1846,16 +1966,34 @@ elseif type(source) ~= "function" then
     end
 end
 
+local terminalList
+if files[1][1]=="bankAPI.lua" then
+    print("Allow player terminals to issue $10,000 cards.")
+    print("Enter terminal IDs separated by spaces.")
+    write("Player IDs [Enter to disable issuance] > ")
+    local ids = {}
+    for id in read():gmatch("%S+") do
+        assert(id:match("^%d+$") and tonumber(id)<=2147483647, "Invalid terminal ID")
+        ids[#ids+1] = "["..tonumber(id).."]=true"
+    end
+    if #ids>0 then terminalList = "{"..table.concat(ids,",").."}" end
+end
+
 -- Validate everything before changing installed files. Only replace programs.
 for _, file in ipairs(files) do
     local name, marker = file[1], file[2]
     file.path = file[3] or "/"..name
     file.data = source(name)
     assert(file.data and file.data:find(marker, 1, true), "Wrong file - "..name)
-    if bankID and name ~= "bankUI.lua" then
+    if bankID and (name == "player.lua" or name == "leaderboard.lua") then
         local count
         file.data, count = file.data:gsub("bankServer%s*=%s*%d+", "bankServer = "..bankID, 1)
         assert(count==1, "Could not set the bank ID")
+    end
+    if terminalList and name=="startup.lua" then
+        local count
+        file.data, count = file.data:gsub("playerComputers = nil", "playerComputers = "..terminalList, 1)
+        assert(count==1, "Could not set the player terminal IDs")
     end
     assert(load(file.data, "@"..name, "t", {}))
     assert(not fs.isDir(file.path) and not fs.isReadOnly(file.path), "Cannot write to "..file.path)

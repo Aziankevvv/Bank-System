@@ -111,7 +111,7 @@ end
 local function cash(n) if n==nil then return '?' end return string.format('%+.0f',n) end
 local function rate(w,l) if w+l==0 then return '--' end return string.format('%.0f%%',w*100/(w+l)) end
 local function cardName(p,room)
-  local name=p.name or 'Ohne Namen'
+  local name=p.name or 'Unnamed'
   if #name<=room then return name end
   return name:sub(1,math.max(0,room-3))..'...'
 end

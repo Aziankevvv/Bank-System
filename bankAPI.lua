@@ -1,6 +1,7 @@
 -- CC:Tweaked | Casino Bank
 -- Keep the two-line account format and the original ATM entry points.
 local lifecyclePath = "/bank_account_lifecycle"
+local claimsPath = "/bank_disk_claims"
 local pending = "/bank_pending"
 local maxCents = 99999999999999
 
@@ -45,12 +46,12 @@ local function recover()
     local entries = assert(textutils.unserialize(readText(pending)), "Invalid bank journal")
     for _, entry in ipairs(entries) do
         local path = entry.path
-        assert(path == lifecyclePath or path:match("^/saves/%d+$"), "Invalid journal path")
+        assert(path == lifecyclePath or path == claimsPath or path:match("^/saves/%d+$"), "Invalid journal path")
         if entry.remove then
             if fs.exists(path) then fs.delete(path) end
         elseif fs.exists(path..".new") then
             if fs.exists(path) then
-                if path == lifecyclePath then
+                if path == lifecyclePath or path == claimsPath then
                     if fs.exists(path..".bak") then fs.delete(path..".bak") end
                     fs.move(path, path..".bak")
                 else
@@ -80,9 +81,34 @@ function init()
     if not fs.exists("/saves") then fs.makeDir("/saves") end
     if not fs.exists("/atms") then fs.makeDir("/atms") end
     recover()
-    if not fs.exists(lifecyclePath) and fs.exists(lifecyclePath..".bak") then
-        fs.move(lifecyclePath..".bak", lifecyclePath)
+    for _, path in ipairs({lifecyclePath, claimsPath}) do
+        if not fs.exists(path) and fs.exists(path..".bak") then fs.move(path..".bak", path) end
     end
+end
+
+local function claimOwner(msg)
+    local name, uuid = msg.player, msg.uuid
+    if type(name) ~= "string" or #name > 16 or not name:match("^[%w_]+$") then
+        return nil, "Player name unavailable"
+    end
+    if uuid ~= nil then
+        if type(uuid) ~= "string" then return nil, "Invalid player ID" end
+        uuid = uuid:lower():gsub("-", "")
+        if #uuid ~= 32 or uuid:find("[^%da-f]") then return nil, "Invalid player ID" end
+    end
+    recover()
+    local claims = {}
+    if fs.exists(claimsPath) then
+        claims = textutils.unserialize(readText(claimsPath))
+        assert(type(claims) == "table", "Invalid disk claim data")
+    end
+    local key = name:lower()
+    if uuid then
+        for id, entry in pairs(claims) do
+            if entry.uuid == uuid then key = id break end
+        end
+    end
+    return claims, key, uuid
 end
 
 function getLifecycle()
@@ -159,6 +185,58 @@ end
 
 local function validPin(pin)
     return type(pin) == "string" and pin:match("^%d%d%d%d%d$")
+end
+
+-- Reserve before moving stock. Once bound, only this disk can finish setup.
+-- The account, name and permanent claim share one recoverable commit.
+local starterBalance = 10000
+function diskClaim(sender, msg)
+    local claims, key, uuid = claimOwner(msg)
+    if not claims then return {error=key} end
+    local old, op = claims[key], msg.op
+    local function persist(status)
+        commit({{path=claimsPath,data=textutils.serialize(claims)}})
+        return {status=status}
+    end
+    if op == "status" then
+        if old and not old.issued and old.card and old.terminal == sender and old.uuid == uuid
+            and not fs.exists("/saves/"..old.card) and not getLifecycle()[old.card] then
+            return {status="claimed", starter=starterBalance, resume=tonumber(old.card), ticket=old.ticket}
+        end
+        return {status=old and "claimed" or "available", starter=starterBalance}
+    elseif op == "reserve" then
+        if old then return {status="claimed"} end
+        if msg.version ~= 2 then return {error="Update the player terminal"} end
+        claims[key] = {terminal=sender, uuid=uuid, ticket=msg.request, time=os.epoch("utc")}
+        return persist("reserved")
+    end
+    if not old or old.issued or old.terminal ~= sender or old.uuid ~= uuid or
+        not old.ticket or msg.ticket ~= old.ticket then
+        return {error="Invalid or finished disk request"}
+    end
+    if op == "release" and not old.card then
+        claims[key] = nil
+        return persist("available")
+    end
+    local id = cardID(msg.card)
+    if not id or fs.exists("/saves/"..id) or getLifecycle()[id] then
+        return {error="Card already used or invalid"}
+    end
+    if op == "bind" and not old.card then
+        for _, entry in pairs(claims) do
+            if entry.card == id then return {error="Card already reserved"} end
+        end
+        old.card = id
+        return persist("bound")
+    elseif op == "activate" and old.card == id and validPin(msg.pin) then
+        old.issued, old.ticket = true, nil
+        saveLifecycle({
+            saved({id=id, value=starterBalance*100, pin=msg.pin}),
+            {path=claimsPath, data=textutils.serialize(claims)}
+        }, id, true, msg.player)
+        return {status="issued", card=tonumber(id), balance=starterBalance}
+    end
+    return {error="Invalid disk request or PIN"}
 end
 
 function create(acc, atm, pin, name)
